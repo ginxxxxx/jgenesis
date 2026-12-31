@@ -4451,6 +4451,8 @@ dependencies = [
  "genesis-config",
  "genesis-core",
  "jgenesis-common",
+ "log",
+ "sdl3",
 ]
 
 [[package]]

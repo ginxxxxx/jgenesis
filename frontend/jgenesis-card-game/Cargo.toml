@@ -3,6 +3,11 @@ name = "jgenesis-card-game"
 version = { workspace = true }
 edition = "2024"
 
+[features]
+default = ["sdl3-build-from-source"]
+sdl3-build-from-source = ["sdl3/build-from-source"]
+sdl3-static-link = ["sdl3/static-link"]
+
 [[bin]]
 name = "jgenesis-cards"
 path = "src/main.rs"
@@ -17,6 +22,8 @@ genesis-components = { workspace = true }
 genesis-config = { workspace = true }
 genesis-core = { workspace = true }
 jgenesis-common = { workspace = true }
+log = { workspace = true }
+sdl3 = { workspace = true }
 
 [lints]
 workspace = true

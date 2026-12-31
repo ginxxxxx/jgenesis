@@ -13,10 +13,19 @@ use jgenesis_common::frontend::{
     AudioOutput, Color as GenesisColor, ConstantInputPoller, EmulatorTrait, FrameSize,
     RenderFrameOptions, Renderer, SaveWriter, TickEffect,
 };
+use sdl3::AudioSubsystem;
+use sdl3::audio::{AudioCallback, AudioFormat, AudioSpec, AudioStream, AudioStreamWithCallback};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+const AUDIO_BUFFER_LEN: usize = 16;
+const AUDIO_QUEUE_TARGET: usize = 2048;
 
 #[derive(Debug, Parser)]
 #[command(about = "Play a Genesis ROM and collect its sprites as cards")]
@@ -85,12 +94,105 @@ impl Renderer for FrameRenderer {
     }
 }
 
-struct SilentAudio;
+struct SdlAudioCallback {
+    state: Arc<Mutex<AudioCallbackState>>,
+}
 
-impl AudioOutput for SilentAudio {
-    type Err = Infallible;
+struct AudioCallbackState {
+    samples: VecDeque<(f32, f32)>,
+    emulator_thread: Thread,
+    error: Option<String>,
+}
 
-    fn push_sample(&mut self, _sample_l: f64, _sample_r: f64) -> Result<(), Self::Err> {
+impl AudioCallback<f32> for SdlAudioCallback {
+    fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
+        if requested <= 0 {
+            return;
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sample_count = ((requested + 1) / 2) as usize;
+        for _ in 0..sample_count {
+            let (left, right) = state.samples.pop_front().unwrap_or((0.0, 0.0));
+            if let Err(error) = stream.put_data_f32(&[left, right]) {
+                log::error!("Failed to write emulator audio samples: {error}");
+                state.error = Some(error.to_string());
+                state.emulator_thread.unpark();
+                break;
+            }
+        }
+        if state.samples.len() <= AUDIO_QUEUE_TARGET {
+            state.emulator_thread.unpark();
+        }
+    }
+}
+
+struct SdlAudioOutput {
+    _audio_subsystem: AudioSubsystem,
+    stream: AudioStreamWithCallback<SdlAudioCallback>,
+    state: Arc<Mutex<AudioCallbackState>>,
+    stream_started: bool,
+    pending_samples: Vec<(f32, f32)>,
+}
+
+impl SdlAudioOutput {
+    fn new() -> anyhow::Result<Self> {
+        let sdl = sdl3::init()?;
+        let audio_subsystem = sdl.audio()?;
+        let state = Arc::new(Mutex::new(AudioCallbackState {
+            samples: VecDeque::with_capacity(AUDIO_QUEUE_TARGET),
+            emulator_thread: thread::current(),
+            error: None,
+        }));
+        let callback = SdlAudioCallback { state: Arc::clone(&state) };
+        let stream = audio_subsystem.open_playback_stream(
+            &AudioSpec {
+                freq: Some(jgenesis_common::audio::DEFAULT_OUTPUT_FREQUENCY as i32),
+                channels: Some(2),
+                format: Some(AudioFormat::f32_sys()),
+            },
+            callback,
+        )?;
+
+        Ok(Self {
+            _audio_subsystem: audio_subsystem,
+            stream,
+            state,
+            stream_started: false,
+            pending_samples: Vec::with_capacity(AUDIO_BUFFER_LEN),
+        })
+    }
+}
+
+impl AudioOutput for SdlAudioOutput {
+    type Err = io::Error;
+
+    fn push_sample(&mut self, sample_l: f64, sample_r: f64) -> Result<(), Self::Err> {
+        self.pending_samples.push((sample_l as f32, sample_r as f32));
+        if self.pending_samples.len() == AUDIO_BUFFER_LEN {
+            loop {
+                let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(error) = state.error.take() {
+                    return Err(io::Error::other(error));
+                }
+                if state.samples.len() <= AUDIO_QUEUE_TARGET {
+                    state.samples.extend(self.pending_samples.drain(..));
+                    let should_start =
+                        !self.stream_started && state.samples.len() >= AUDIO_QUEUE_TARGET;
+                    drop(state);
+
+                    if should_start {
+                        self.stream.resume().map_err(io::Error::other)?;
+                        self.stream_started = true;
+                    }
+                    break;
+                }
+
+                drop(state);
+                thread::park_timeout(Duration::from_secs(1));
+            }
+        }
+
         Ok(())
     }
 }
@@ -156,7 +258,7 @@ impl SaveWriter for FileSaveWriter {
 struct EmulatorRuntime {
     emulator: GenesisEmulator,
     renderer: FrameRenderer,
-    audio: SilentAudio,
+    audio: SdlAudioOutput,
     inputs: GenesisInputs,
     save_writer: FileSaveWriter,
     error: Option<String>,
@@ -181,6 +283,7 @@ fn main() -> anyhow::Result<()> {
         GenesisEmulatorConfig::default(),
         &mut save_writer,
     )?;
+    let audio = SdlAudioOutput::new()?;
 
     let mut renderer = FrameRenderer {
         size: FrameSize { width: 320, height: 224 },
@@ -206,7 +309,7 @@ fn main() -> anyhow::Result<()> {
     app.insert_non_send(EmulatorRuntime {
         emulator,
         renderer,
-        audio: SilentAudio,
+        audio,
         inputs: GenesisInputs::default(),
         save_writer,
         error: None,
