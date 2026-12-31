@@ -1463,3 +1463,32 @@ fn h_counter_h40() {
         pixel_to_internal_h_h40,
     );
 }
+
+#[test]
+fn sprite_image_preserves_transparency_and_horizontal_flip() {
+    use crate::debug::SpriteAttributeEntry;
+
+    let mut vdp = new_vdp();
+    vdp.vram[0] = 0x10;
+    vdp.cram[1] = 0x0EEE;
+    let sprite = SpriteAttributeEntry {
+        tile_number: 0,
+        palette: 0,
+        h_cells: 1,
+        v_cells: 1,
+        ..Default::default()
+    };
+    let state = vdp.to_debug_state();
+
+    let (size, pixels) = state.sprite_image(sprite);
+    assert_eq!(size.width, 8);
+    assert_eq!(size.height, 8);
+    assert_ne!(pixels[0].a, 0);
+    assert_eq!(pixels[1].a, 0);
+
+    let (flipped_size, flipped_pixels) =
+        state.sprite_image(SpriteAttributeEntry { h_flip: true, ..sprite });
+    assert_eq!(flipped_size, size);
+    assert_eq!(flipped_pixels[0].a, 0);
+    assert_ne!(flipped_pixels[7].a, 0);
+}

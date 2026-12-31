@@ -56,16 +56,26 @@ The DirectX 12 wgpu backend is currently configured in such a way that it requir
 
 # Build & Run
 
-Build and run:
+The default app is the Bevy Genesis sprite-card game. Launch it with a Genesis/Mega Drive ROM:
 
 ```shell
-cargo run --release
+cargo run --release -- /path/to/game.bin
+```
+
+Use arrow keys and Z/X/C/A/S/D to play; press Space to collect the next visible sprite as a card.
+Each distinct sprite card adds one point. The prototype currently has no audio output.
+Cards and score are saved next to the ROM in a `<rom filename>.cards` sidecar file.
+
+The original multi-console emulator UI remains available explicitly:
+
+```shell
+cargo run --release -p jgenesis-gui
 ```
 
 For local development, the `dev-fast` profile has a lower optimization level and should have faster incremental compile times (at the cost of worse runtime performance):
 
 ```shell
-cargo run --profile dev-fast
+cargo run --profile dev-fast -- /path/to/game.bin
 ```
 
 For one-time builds, the `release-lto` profile enables fat LTOs and a few other build settings that improve runtime performance and decrease binary size at the cost of much longer compile times:

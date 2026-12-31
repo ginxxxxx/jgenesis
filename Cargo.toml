@@ -6,7 +6,7 @@ members = [
     "backend/*",
     "frontend/*",
 ]
-default-members = ["frontend/jgenesis-gui"]
+default-members = ["frontend/jgenesis-card-game"]
 resolver = "3"
 
 [workspace.package]
@@ -19,6 +19,7 @@ arboard = "3"
 base64 = "0.23"
 bincode = "2"
 bytemuck = { version = "1", features = ["derive"] }
+bevy = { version = "0.20", default-features = false, features = ["2d", "ui", "png"] }
 chd = "0.3"
 clap = { version = "4", features = ["derive"] }
 crc = "3"

@@ -31,6 +31,7 @@ Linux, Windows, macOS, and web (WASM) are officially supported.
 * Optional CPU overclocking for Sega Master System, Game Gear, and Genesis emulation
 * Optional 2-4x GSU overclocking for SNES Super FX games
 * Can run the Titan Overdrive and Titan Overdrive 2 demos for the Mega Drive
+* Bevy-based Genesis sprite-card game; collect sprite artwork from a running ROM
 
 ## System Requirements
 

@@ -8,7 +8,7 @@ use crate::vdp::{
     SpriteData, Vdp, Vram, Vsram, colors, render, sprites,
 };
 use jgenesis_common::debug::{DebugBytesView, DebugMemoryView, DebugWordsView, Endian};
-use jgenesis_common::frontend::Color;
+use jgenesis_common::frontend::{Color, FrameSize};
 use jgenesis_common::num::U16Ext;
 use std::ops::Range;
 
@@ -98,6 +98,53 @@ impl Vdp {
 }
 
 impl VdpDebugState {
+    #[must_use]
+    pub fn sprite_image(&self, sprite: SpriteAttributeEntry) -> (FrameSize, Vec<Color>) {
+        let cell_height_shift = self.registers.interlacing_mode.cell_height_shift();
+        let cell_height = 1_u16 << cell_height_shift;
+        let width = u32::from(sprite.h_cells) * 8;
+        let height = u32::from(sprite.v_cells) * u32::from(cell_height);
+        let mut pixels = vec![Color::TRANSPARENT; (width * height) as usize];
+
+        for y in 0..height {
+            let sprite_y = if sprite.v_flip { height - 1 - y } else { y };
+            let cell_y = (sprite_y / u32::from(cell_height)) as u16;
+            let row = (sprite_y % u32::from(cell_height)) as u16;
+
+            for x in 0..width {
+                let sprite_x = if sprite.h_flip { width - 1 - x } else { x };
+                let cell_x = (sprite_x / 8) as u16;
+                let column = (sprite_x % 8) as usize;
+                let pattern_generator =
+                    sprite.tile_number.wrapping_add(cell_x * u16::from(sprite.v_cells) + cell_y);
+                let colors = render::read_pattern_generator_row(
+                    &self.vram,
+                    PatternGeneratorRowArgs {
+                        vertical_flip: false,
+                        horizontal_flip: false,
+                        pattern_generator,
+                        row,
+                        cell_height_shift,
+                    },
+                );
+                let color_id = colors[column];
+
+                let pixel = if color_id == 0 {
+                    Color::TRANSPARENT
+                } else {
+                    parse_gen_color(
+                        colors::resolve(&self.cram, sprite.palette, color_id),
+                        ColorModifier::None,
+                        &self.color_tables,
+                    )
+                };
+                pixels[(y * width + x) as usize] = pixel;
+            }
+        }
+
+        (FrameSize { width, height }, pixels)
+    }
+
     pub fn copy_cram(&self, out: &mut [CramEntry], modifier: ColorModifier) {
         for (out_entry, &cram_color) in out.iter_mut().zip(self.cram.as_ref()) {
             *out_entry = CramEntry {

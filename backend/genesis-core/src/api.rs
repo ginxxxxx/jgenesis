@@ -10,6 +10,7 @@ use bincode::{Decode, Encode};
 use cdrom::reader::CdRom;
 use genesis_components::cartridge::Cartridge;
 use genesis_components::vdp::VdpTickEffect;
+use genesis_components::vdp::debug::VdpDebugState;
 use genesis_config::{
     GenesisAspectRatio, GenesisButton, GenesisEmulatorConfig, GenesisInputs, GenesisRegion,
 };
@@ -88,6 +89,11 @@ pub struct GenesisEmulator {
 }
 
 impl GenesisEmulator {
+    #[must_use]
+    pub fn vdp_debug_state(&self) -> VdpDebugState {
+        self.bus.vdp.to_debug_state()
+    }
+
     /// # Errors
     ///
     /// Propagates any errors encountered while initializing Sega CD (if Sega CD is enabled).
