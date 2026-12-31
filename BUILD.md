@@ -68,6 +68,8 @@ Cards show a best-effort automatic `TEXT`, `NUMBER`, or `ART` tag with a matchin
 detection handles both transparent and solid-color sprite backgrounds. Click a card to cycle its tag
 and return to automatic classification; manual tags are saved next to the ROM in the
 `<rom filename>.cards` sidecar file.
+Use two-finger trackpad or mouse-wheel scrolling over the card gallery or the second window. The
+second window shows live Genesis VDP counters, interrupt/DMA state, and registers.
 
 The original multi-console emulator UI remains available explicitly:
 

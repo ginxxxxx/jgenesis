@@ -1,4 +1,5 @@
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::RenderTarget;
 use bevy::image::{Image, ImageSampler};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::picking::hover::Hovered;
@@ -7,7 +8,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::text::FontSize;
 use bevy::ui::{UiGlobalTransform, UiSystems};
 use bevy::ui_widgets::{Activate, Button, observe};
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, WindowRef};
 use bincode::{Decode, Encode};
 use clap::Parser;
 use genesis_components::debug::{CopySpriteAttributesResult, SpriteAttributeEntry};
@@ -74,6 +75,15 @@ struct ScrollToBottom;
 
 #[derive(Component)]
 struct GameDisplay;
+
+#[derive(Component)]
+struct EmulatorDebugText;
+
+#[derive(Component)]
+struct EmulatorDebugWindow;
+
+#[derive(Component)]
+struct EmulatorDebugViewport;
 
 #[derive(Clone, Copy, Debug, Encode, Decode, PartialEq, Eq)]
 enum CardKind {
@@ -687,7 +697,7 @@ fn main() -> anyhow::Result<()> {
     .insert_resource(ScreenTexture { image: screen_texture, frame_size })
     .insert_resource(card_collection)
     .add_systems(Startup, setup_ui)
-    .add_systems(Update, (update_game, scroll_card_gallery))
+    .add_systems(Update, (update_game, scroll_card_gallery, scroll_emulator_debug_window))
     .add_systems(PostUpdate, scroll_to_bottom_after_collect.after(UiSystems::Layout));
     app.run();
 
@@ -701,6 +711,47 @@ fn setup_ui(
     mut images: ResMut<'_, Assets<Image>>,
 ) {
     commands.spawn(Camera2d);
+    let debug_window = commands
+        .spawn(Window {
+            title: "jgenesis Emulator Internals".into(),
+            resolution: (640, 840).into(),
+            ..default()
+        })
+        .insert(EmulatorDebugWindow)
+        .id();
+    let debug_camera =
+        commands.spawn((Camera2d, RenderTarget::Window(WindowRef::Entity(debug_window)))).id();
+    commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: percent(100),
+                min_height: px(0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                padding: UiRect::all(px(18)),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.035, 0.047, 0.075)),
+            UiTargetCamera(debug_camera),
+            ScrollPosition::default(),
+            EmulatorDebugViewport,
+        ))
+        .with_children(|viewport| {
+            viewport.spawn((
+                Text::new("GENESIS EMULATOR INTERNALS"),
+                TextFont { font_size: FontSize::Px(20.0), ..default() },
+                TextColor(Color::srgb(0.98, 0.76, 0.33)),
+            ));
+            viewport.spawn((
+                Text::new("Waiting for emulator state..."),
+                TextFont { font_size: FontSize::Px(13.0), ..default() },
+                TextColor(Color::srgb(0.74, 0.87, 0.82)),
+                EmulatorDebugText,
+            ));
+        });
+
     let mut gallery_entity = None;
     commands
         .spawn((
@@ -826,20 +877,58 @@ fn scroll_card_gallery(
         With<CardGallery>,
     >,
 ) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
     let events: Vec<_> = mouse_wheel.read().copied().collect();
     if events.is_empty() {
         return;
     }
 
-    let Ok(window) = windows.single() else {
-        return;
-    };
     let Some(cursor_position) = window.physical_cursor_position() else {
         return;
     };
     let Ok((mut scroll_position, computed, transform)) = gallery.single_mut() else {
         return;
     };
+    scroll_viewport(&events, &mut scroll_position, computed, transform, cursor_position);
+}
+
+fn scroll_emulator_debug_window(
+    mut mouse_wheel: MessageReader<'_, '_, MouseWheel>,
+    windows: Query<'_, '_, (Entity, &Window), With<EmulatorDebugWindow>>,
+    mut viewport: Query<
+        '_,
+        '_,
+        (&mut ScrollPosition, &ComputedNode, &UiGlobalTransform),
+        With<EmulatorDebugViewport>,
+    >,
+) {
+    let Ok((window_entity, window)) = windows.single() else {
+        return;
+    };
+    let events: Vec<_> =
+        mouse_wheel.read().filter(|event| event.window == window_entity).copied().collect();
+    if events.is_empty() {
+        return;
+    }
+
+    let Some(cursor_position) = window.physical_cursor_position() else {
+        return;
+    };
+    let Ok((mut scroll_position, computed, transform)) = viewport.single_mut() else {
+        return;
+    };
+    scroll_viewport(&events, &mut scroll_position, computed, transform, cursor_position);
+}
+
+fn scroll_viewport(
+    events: &[MouseWheel],
+    scroll_position: &mut ScrollPosition,
+    computed: &ComputedNode,
+    transform: &UiGlobalTransform,
+    cursor_position: Vec2,
+) {
     if !computed.contains_point(*transform, cursor_position) {
         return;
     }
@@ -869,8 +958,24 @@ fn update_game(
     mut collection: ResMut<'_, CardCollection>,
     mut screen: ResMut<'_, ScreenTexture>,
     mut images: ResMut<'_, Assets<Image>>,
-    mut score_text: Query<'_, '_, &mut Text, With<ScoreText>>,
-    mut status_text: Query<'_, '_, &mut Text, (With<StatusText>, Without<ScoreText>)>,
+    mut score_text: Query<
+        '_,
+        '_,
+        &mut Text,
+        (With<ScoreText>, Without<StatusText>, Without<EmulatorDebugText>),
+    >,
+    mut status_text: Query<
+        '_,
+        '_,
+        &mut Text,
+        (With<StatusText>, Without<ScoreText>, Without<EmulatorDebugText>),
+    >,
+    mut debug_text: Query<
+        '_,
+        '_,
+        &mut Text,
+        (With<EmulatorDebugText>, Without<ScoreText>, Without<StatusText>),
+    >,
     gallery: Query<'_, '_, Entity, With<CardGallery>>,
     windows: Query<'_, '_, &Window, With<PrimaryWindow>>,
     mut game_display: Query<'_, '_, &mut Node, With<GameDisplay>>,
@@ -893,6 +998,10 @@ fn update_game(
                 }
             }
         }
+    }
+
+    if let Ok(mut text) = debug_text.single_mut() {
+        **text = emulator_debug_summary(&runtime.emulator, runtime.renderer.size);
     }
 
     if runtime.renderer.updated {
@@ -940,6 +1049,42 @@ fn update_game(
     if let Ok(mut text) = status_text.single_mut() {
         **text = message;
     }
+}
+
+fn emulator_debug_summary(emulator: &GenesisEmulator, frame_size: FrameSize) -> String {
+    let debug_state = emulator.vdp_debug_state();
+    let internal = debug_state.internal_state();
+    let mut output = format!(
+        "VIDEO\nFramebuffer: {} x {}\n\nVDP INTERNAL STATE\nScanline: {}\nPixel: {}\nMCLK on scanline: {}\nInternal H: {}\nExternal H: 0x{:02X}\nV counter: 0x{:02X}\nVBlank: {}\nV interrupt pending: {}\nH interrupt pending: {}\nH interrupt counter: {}\nData port mode: {:?}\nData port address: 0x{:06X}\nDMA active: {}",
+        frame_size.width,
+        frame_size.height,
+        internal.scanline,
+        internal.pixel,
+        internal.scanline_mclk,
+        internal.internal_h,
+        internal.external_h,
+        internal.v,
+        internal.vblank_flag,
+        internal.v_interrupt_pending,
+        internal.h_interrupt_pending,
+        internal.h_interrupt_counter,
+        internal.data_port_mode,
+        internal.data_port_address,
+        internal.dma_active,
+    );
+
+    debug_state.dump_registers(|group, fields| {
+        output.push_str("\n\n");
+        output.push_str(group);
+        for (label, value) in fields {
+            output.push_str("\n  ");
+            output.push_str(label);
+            output.push_str(": ");
+            output.push_str(value);
+        }
+    });
+
+    output
 }
 
 fn update_inputs(inputs: &mut GenesisInputs, keyboard: &ButtonInput<KeyCode>) {
