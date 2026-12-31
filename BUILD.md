@@ -64,7 +64,10 @@ cargo run --release -- /path/to/game.bin
 
 Use arrow keys and Z/X/C/A/S/D to play; press Space to collect the next visible sprite as a card.
 Each distinct sprite card adds one point. Game audio plays through the system's default output device.
-Cards and score are saved next to the ROM in a `<rom filename>.cards` sidecar file.
+Cards show a best-effort automatic `TEXT`, `NUMBER`, or `ART` tag with a matching border color. Text
+detection handles both transparent and solid-color sprite backgrounds. Click a card to cycle its tag
+and return to automatic classification; manual tags are saved next to the ROM in the
+`<rom filename>.cards` sidecar file.
 
 The original multi-console emulator UI remains available explicitly:
 
