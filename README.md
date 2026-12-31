@@ -2,7 +2,7 @@
 
 Cross-platform multi-console emulator supporting a number of 8-bit and 16-bit gaming consoles.
 
-Linux, Windows, and web (WASM) are officially supported. Other platforms may work but have not been tested.
+Linux, Windows, macOS, and web (WASM) are officially supported.
 
 ## Features
 
@@ -34,9 +34,9 @@ Linux, Windows, and web (WASM) are officially supported. Other platforms may wor
 
 ## System Requirements
 
-* **CPU**: Published release builds require a 64-bit x86 CPU with SSE4.2 support (every x86 CPU made since ~2011 should have this)
+* **CPU**: Published Linux and Windows releases require a 64-bit x86 CPU with SSE4.2 support (every x86 CPU made since ~2011 should have this)
   * Builds from source have no particular CPU requirements
-* **GPU**: Must support Vulkan (cross-platform) or DirectX 12 (Windows 10+)
+* **GPU**: Must support Vulkan (Linux), DirectX 12 (Windows 10+), or Metal (macOS)
 * **RAM**: 300 MB free or so should be enough with default settings
   * Some settings can significantly increase RAM usage, e.g. increasing rewind buffer length or loading CD-ROM images into RAM
 

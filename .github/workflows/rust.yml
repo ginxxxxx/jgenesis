@@ -60,6 +60,19 @@ jobs:
     - name: Run tests with unstable cores enabled
       run: |
         cargo test --all --features unstable-cores
+  build-macos:
+    runs-on: macos-latest
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install latest stable Rust toolchain
+      run: |
+        rustup update
+
+    - name: Check macOS GUI build
+      run: |
+        cargo check --locked -p jgenesis-gui
   miri:
     runs-on: ubuntu-latest
 

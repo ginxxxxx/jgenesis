@@ -20,6 +20,9 @@ Building SDL3 from source requires a C build toolchain. See also:
 * [SDL3 Linux README](https://github.com/libsdl-org/SDL/blob/main/docs/README-linux.md)
 * [SDL3 Windows README](https://github.com/libsdl-org/SDL/blob/main/docs/README-windows.md)
 
+On macOS, install the Xcode Command Line Tools (`xcode-select --install`) to provide the compiler and SDK used to build SDL3.
+The default graphics backend uses Metal.
+
 Example command to disable building SDL3 from source:
 
 ```shell

@@ -56,7 +56,7 @@ pub const WGPU_BACKEND: HelpText = HelpText {
     heading: "wgpu Backend",
     text: &[
         "Specify which graphics API wgpu will use.",
-        "Auto is generally DirectX 12 on Windows and Vulkan on other platforms.",
+        "Auto uses DirectX 12 on Windows when available, Metal on macOS, and Vulkan on other platforms.",
     ],
 };
 

@@ -26,6 +26,11 @@ pub enum WgpuBackend {
 impl WgpuBackend {
     #[must_use]
     pub fn to_wgpu(self) -> wgpu::Backends {
+        #[cfg(target_os = "macos")]
+        if self == WgpuBackend::Auto {
+            return wgpu::Backends::METAL;
+        }
+
         #[cfg(target_os = "windows")]
         if self == WgpuBackend::Auto && supports_dx12() {
             // Prefer DX12 on Windows if supported (necessary because wgpu prefers Vulkan over DX12)
@@ -38,6 +43,16 @@ impl WgpuBackend {
             WgpuBackend::Vulkan => wgpu::Backends::VULKAN,
             WgpuBackend::DirectX12 => wgpu::Backends::DX12,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::WgpuBackend;
+
+    #[test]
+    fn auto_uses_metal() {
+        assert_eq!(WgpuBackend::Auto.to_wgpu(), wgpu::Backends::METAL);
     }
 }
 

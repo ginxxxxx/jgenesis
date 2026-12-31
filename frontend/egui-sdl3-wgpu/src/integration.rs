@@ -364,6 +364,13 @@ impl Frame {
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
                 log::debug!("Skipping frame because wgpu surface is occluded");
+                if !self.window_shown {
+                    // A hidden SDL window can remain occluded until it is shown, preventing its first frame from rendering.
+                    self.window.show();
+                    self.window.raise();
+                    self.window_shown = true;
+                    self.platform.context().request_repaint();
+                }
                 return Ok(FrameRunEffect::None);
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation => {

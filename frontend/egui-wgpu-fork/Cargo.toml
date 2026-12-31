@@ -52,7 +52,7 @@ fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
 macos-window-resize-jitter-fix = ["wgpu/metal"]
 
 [dependencies]
-epaint = { workspace = true, default-features = false, features = ["bytemuck"] }
+epaint = { workspace = true, features = ["bytemuck"] }
 
 ahash.workspace = true
 bytemuck.workspace = true
@@ -65,5 +65,5 @@ wgpu = { workspace = true, features = ["wgsl"] }
 
 # Optional dependencies:
 
-egui = { workspace = true, optional = true, default-features = false }
-winit = { workspace = true, optional = true, default-features = false }
+egui = { version = "0.34", optional = true, default-features = false }
+winit = { version = "0.30", optional = true, default-features = false }

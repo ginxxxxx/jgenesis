@@ -80,7 +80,7 @@ winresource = "0.1"
 # Dependencies needed only by egui-wgpu fork
 ahash = "0.8"
 document-features = "0.2"
-epaint = "0.34"
+epaint = { version = "0.34", default-features = false }
 profiling = "1"
 type-map = "0.5"
 

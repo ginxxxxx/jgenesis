@@ -199,16 +199,21 @@ impl App {
     }
 
     fn render_wgpu_backend_setting(&mut self, ui: &mut Ui, window: OpenWindow) {
+        #[cfg(target_os = "windows")]
+        let backend_choices = [
+            (WgpuBackend::Auto, "Auto"),
+            (WgpuBackend::Vulkan, "Vulkan"),
+            (WgpuBackend::DirectX12, "DirectX 12"),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let backend_choices = [(WgpuBackend::Auto, "Auto"), (WgpuBackend::Vulkan, "Vulkan")];
+
         let rect = ui
             .group(|ui| {
                 ui.add_enabled_ui(!self.emu_runner.status().is_running(), |ui| {
                     ui.label("wgpu backend");
                     ui.horizontal(|ui| {
-                        for (value, label) in [
-                            (WgpuBackend::Auto, "Auto"),
-                            (WgpuBackend::Vulkan, "Vulkan"),
-                            (WgpuBackend::DirectX12, "DirectX 12"),
-                        ] {
+                        for (value, label) in backend_choices {
                             ui.radio_value(&mut self.config.common.wgpu_backend, value, label);
                         }
                     });
