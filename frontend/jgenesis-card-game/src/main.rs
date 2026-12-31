@@ -3,6 +3,7 @@ use bevy::image::{Image, ImageSampler};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::text::FontSize;
+use bevy::window::PrimaryWindow;
 use bincode::{Decode, Encode};
 use clap::Parser;
 use genesis_components::debug::{CopySpriteAttributesResult, SpriteAttributeEntry};
@@ -25,7 +26,10 @@ struct Args {
 }
 
 #[derive(Resource)]
-struct ScreenTexture(Handle<Image>);
+struct ScreenTexture {
+    image: Handle<Image>,
+    frame_size: FrameSize,
+}
 
 #[derive(Resource, Default, Clone, Debug, Encode, Decode, PartialEq, Eq)]
 struct CardCollection {
@@ -40,6 +44,9 @@ struct StatusText;
 
 #[derive(Component)]
 struct CardGallery;
+
+#[derive(Component)]
+struct GameDisplay;
 
 #[derive(Clone, Debug, Encode, Decode, PartialEq, Eq)]
 struct SpriteCard {
@@ -72,10 +79,7 @@ impl Renderer for FrameRenderer {
         _options: RenderFrameOptions,
     ) -> Result<(), Self::Err> {
         self.size = frame_size;
-        self.pixels = frame_buffer[..frame_size.len() as usize]
-            .iter()
-            .flat_map(|color| [color.r, color.g, color.b, color.a])
-            .collect();
+        self.pixels = framebuffer_pixels(frame_buffer, frame_size);
         self.updated = true;
         Ok(())
     }
@@ -192,12 +196,13 @@ fn main() -> anyhow::Result<()> {
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "jgenesis Cards".into(),
-            resolution: (1440, 900).into(),
+            resolution: (1600, 1000).into(),
             ..default()
         }),
         ..default()
     }));
     let screen_texture = app.world_mut().resource_mut::<Assets<Image>>().add(initial_image);
+    let frame_size = renderer.size;
     app.insert_non_send(EmulatorRuntime {
         emulator,
         renderer,
@@ -206,7 +211,7 @@ fn main() -> anyhow::Result<()> {
         save_writer,
         error: None,
     })
-    .insert_resource(ScreenTexture(screen_texture))
+    .insert_resource(ScreenTexture { image: screen_texture, frame_size })
     .insert_resource(card_collection)
     .add_systems(Startup, setup_ui)
     .add_systems(Update, update_game);
@@ -244,14 +249,6 @@ fn setup_ui(
                     ..default()
                 },
                 BackgroundColor(Color::srgb(0.06, 0.075, 0.11)),
-                children![(
-                    ImageNode {
-                        image: screen.0.clone(),
-                        image_mode: NodeImageMode::Auto,
-                        ..default()
-                    },
-                    Node { width: px(800), height: px(560), ..default() },
-                )],
             ));
 
             root.spawn((
@@ -312,6 +309,21 @@ fn setup_ui(
                         .id(),
                 );
             });
+
+            root.spawn((
+                ImageNode {
+                    image: screen.image.clone(),
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(1),
+                    height: px(1),
+                    ..default()
+                },
+                GameDisplay,
+            ));
         });
 
     if let Some(gallery) = gallery_entity {
@@ -330,11 +342,13 @@ fn update_game(
     keyboard: Res<'_, ButtonInput<KeyCode>>,
     mut runtime: NonSendMut<'_, EmulatorRuntime>,
     mut collection: ResMut<'_, CardCollection>,
-    screen: Res<'_, ScreenTexture>,
+    mut screen: ResMut<'_, ScreenTexture>,
     mut images: ResMut<'_, Assets<Image>>,
     mut score_text: Query<'_, '_, &mut Text, With<ScoreText>>,
     mut status_text: Query<'_, '_, &mut Text, (With<StatusText>, Without<ScoreText>)>,
     gallery: Query<'_, '_, Entity, With<CardGallery>>,
+    windows: Query<'_, '_, &Window, With<PrimaryWindow>>,
+    mut game_display: Query<'_, '_, &mut Node, With<GameDisplay>>,
     mut commands: Commands<'_, '_>,
 ) {
     update_inputs(&mut runtime.inputs, &keyboard);
@@ -357,7 +371,7 @@ fn update_game(
     }
 
     if runtime.renderer.updated {
-        if let Some(mut image) = images.get_mut(&screen.0) {
+        if let Some(mut image) = images.get_mut(&screen.image) {
             let size = Extent3d {
                 width: runtime.renderer.size.width,
                 height: runtime.renderer.size.height,
@@ -368,7 +382,12 @@ fn update_game(
             }
             image.data = Some(runtime.renderer.pixels.clone());
         }
+        screen.frame_size = runtime.renderer.size;
         runtime.renderer.updated = false;
+    }
+
+    if let (Ok(window), Ok(mut display)) = (windows.single(), game_display.single_mut()) {
+        size_game_display(&mut display, window, screen.frame_size);
     }
 
     let message = if let Some(error) = &runtime.error {
@@ -516,6 +535,38 @@ fn image_from_pixels(size: FrameSize, pixels: &[u8]) -> Image {
     )
 }
 
+fn size_game_display(node: &mut Node, window: &Window, frame_size: FrameSize) {
+    let (left, top, width, height) =
+        game_display_bounds(frame_size, window.width(), window.height());
+    node.width = px(width);
+    node.height = px(height);
+    node.left = px(left);
+    node.top = px(top);
+}
+
+fn game_display_bounds(
+    frame_size: FrameSize,
+    window_width: f32,
+    window_height: f32,
+) -> (f32, f32, f32, f32) {
+    let panel_width = window_width * 0.7;
+    let available_width = (panel_width - 48.0).max(1.0);
+    let available_height = (window_height - 48.0).max(1.0);
+    let scale = (available_width / frame_size.width as f32)
+        .min(available_height / frame_size.height as f32);
+    let width = frame_size.width as f32 * scale;
+    let height = frame_size.height as f32 * scale;
+    ((panel_width - width) / 2.0, (window_height - height) / 2.0, width, height)
+}
+
+fn framebuffer_pixels(frame_buffer: &[GenesisColor], frame_size: FrameSize) -> Vec<u8> {
+    frame_buffer[..frame_size.len() as usize]
+        .iter()
+        // VDP alpha is a compositing marker, not transparency in the final game image.
+        .flat_map(|color| [color.r, color.g, color.b, 255])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +594,27 @@ mod tests {
         let save_writer = FileSaveWriter { rom_path: PathBuf::from("game.cards") };
 
         assert_eq!(save_writer.card_collection_path(), PathBuf::from("game.cards.cards"));
+    }
+
+    #[test]
+    fn framebuffer_pixels_are_opaque_after_vdp_compositing() {
+        let frame = [GenesisColor::rgba(36, 73, 109, 1), GenesisColor::rgba(0, 0, 0, 0)];
+
+        assert_eq!(
+            framebuffer_pixels(&frame, FrameSize { width: 2, height: 1 }),
+            [36, 73, 109, 255, 0, 0, 0, 255],
+        );
+    }
+
+    #[test]
+    fn game_display_fits_logical_viewport_without_changing_aspect_ratio() {
+        let (left, top, width, height) =
+            game_display_bounds(FrameSize { width: 320, height: 224 }, 550.0, 360.0);
+
+        assert!(left >= 0.0);
+        assert!(top >= 0.0);
+        assert!(left + width <= 550.0 * 0.7);
+        assert!(top + height <= 360.0);
+        assert!((width / height - 320.0 / 224.0).abs() < 0.001);
     }
 }
