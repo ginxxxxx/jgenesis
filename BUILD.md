@@ -73,7 +73,9 @@ second window shows live Genesis VDP counters, interrupt/DMA state, and register
 The third window, **jgenesis Card Creator Sandbox**, shows collected cards as camera-facing 2D
 billboards inside a perspective 3D world. Click cards in the library to add them and drag them through
 the world. Number cards bounce, text cards seek number cards, and artwork cards nudge nearby cards;
-collisions create additional motion. The scene autosaves beside the ROM as `<rom filename>.sandbox`.
+collisions create additional motion. Right-drag to look around, use WASD to fly, E/Q to rise or dive,
+and hold Shift to move faster. A subtle grid and starfield provide depth cues. The scene autosaves
+beside the ROM as `<rom filename>.sandbox`.
 
 The original multi-console emulator UI remains available explicitly:
 

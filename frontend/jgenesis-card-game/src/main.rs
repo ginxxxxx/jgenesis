@@ -1,7 +1,7 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{RenderTarget, Viewport};
 use bevy::image::{Image, ImageSampler};
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -174,6 +174,12 @@ struct SandboxDrag {
     plane_origin: Vec3,
 }
 
+#[derive(Default)]
+struct SandboxFlyState {
+    yaw: f32,
+    pitch: f32,
+}
+
 #[derive(Resource, Clone)]
 struct SandboxRenderAssets {
     card_border_mesh: Handle<Mesh>,
@@ -184,12 +190,15 @@ struct SandboxRenderAssets {
     world_x_rail_mesh: Handle<Mesh>,
     world_y_rail_mesh: Handle<Mesh>,
     world_z_rail_mesh: Handle<Mesh>,
+    world_star_mesh: Handle<Mesh>,
     text_border_material: Handle<StandardMaterial>,
     number_border_material: Handle<StandardMaterial>,
     art_border_material: Handle<StandardMaterial>,
     card_background_material: Handle<StandardMaterial>,
     world_frame_material: Handle<StandardMaterial>,
+    world_grid_material: Handle<StandardMaterial>,
     world_backdrop_material: Handle<StandardMaterial>,
+    world_star_material: Handle<StandardMaterial>,
 }
 
 impl SandboxRenderAssets {
@@ -943,6 +952,7 @@ fn create_sandbox_render_assets(
         world_x_rail_mesh: meshes.add(Cuboid::new(SANDBOX_MAX_X - SANDBOX_MIN_X, 2.0, 2.0)),
         world_y_rail_mesh: meshes.add(Cuboid::new(2.0, SANDBOX_MAX_Y - SANDBOX_MIN_Y, 2.0)),
         world_z_rail_mesh: meshes.add(Cuboid::new(2.0, 2.0, SANDBOX_MAX_Z - SANDBOX_MIN_Z)),
+        world_star_mesh: meshes.add(Cuboid::new(4.0, 4.0, 4.0)),
         text_border_material: materials.add(sandbox_unlit_material(CardKind::Text.border_color())),
         number_border_material: materials
             .add(sandbox_unlit_material(CardKind::Number.border_color())),
@@ -951,8 +961,15 @@ fn create_sandbox_render_assets(
         card_background_material: materials
             .add(sandbox_unlit_material(Color::srgb(0.075, 0.09, 0.13))),
         world_frame_material: materials.add(sandbox_unlit_material(Color::srgb(0.16, 0.24, 0.34))),
-        world_backdrop_material: materials
-            .add(sandbox_unlit_material(Color::srgb(0.025, 0.04, 0.07))),
+        world_grid_material: materials.add(sandbox_unlit_material(Color::srgb(0.06, 0.095, 0.15))),
+        world_backdrop_material: materials.add(StandardMaterial {
+            base_color: Color::srgba(0.025, 0.04, 0.07, 0.78),
+            unlit: true,
+            cull_mode: None,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }),
+        world_star_material: materials.add(sandbox_unlit_material(Color::srgb(0.38, 0.55, 0.84))),
     }
 }
 
@@ -978,6 +995,21 @@ fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAs
         Transform::from_xyz(center_x, 0.0, SANDBOX_MIN_Z - 8.0),
     ));
 
+    for index in 1..8 {
+        let y = SANDBOX_MIN_Y + (SANDBOX_MAX_Y - SANDBOX_MIN_Y) * index as f32 / 8.0;
+        commands.spawn((
+            Mesh3d(assets.world_x_rail_mesh.clone()),
+            MeshMaterial3d(assets.world_grid_material.clone()),
+            Transform::from_xyz(center_x, y, SANDBOX_MIN_Z - 4.0),
+        ));
+        let x = SANDBOX_MIN_X + (SANDBOX_MAX_X - SANDBOX_MIN_X) * index as f32 / 8.0;
+        commands.spawn((
+            Mesh3d(assets.world_y_rail_mesh.clone()),
+            MeshMaterial3d(assets.world_grid_material.clone()),
+            Transform::from_xyz(x, 0.0, SANDBOX_MIN_Z - 4.0),
+        ));
+    }
+
     for z in [SANDBOX_MIN_Z, SANDBOX_MAX_Z] {
         for y in [SANDBOX_MIN_Y, SANDBOX_MAX_Y] {
             commands.spawn((
@@ -1002,6 +1034,22 @@ fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAs
                 Transform::from_xyz(x, y, (SANDBOX_MIN_Z + SANDBOX_MAX_Z) * 0.5),
             ));
         }
+    }
+
+    let mut seed = 0x00C0_FFEE_u32;
+    for _ in 0..96 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let x = (seed % 2600) as f32 - 1300.0;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let y = (seed % 2000) as f32 - 1000.0;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let z = -220.0 - (seed % 2600) as f32;
+        let scale = 0.5 + (seed % 8) as f32 * 0.2;
+        commands.spawn((
+            Mesh3d(assets.world_star_mesh.clone()),
+            MeshMaterial3d(assets.world_star_material.clone()),
+            Transform::from_xyz(x, y, z).with_scale(Vec3::splat(scale)),
+        ));
     }
 }
 
@@ -1040,7 +1088,7 @@ fn setup_ui(
             clear_color: ClearColorConfig::Custom(Color::srgb(0.018, 0.028, 0.05)),
             ..default()
         },
-        Projection::Perspective(PerspectiveProjection { far: 3000.0, ..default() }),
+        Projection::Perspective(PerspectiveProjection { far: 10_000.0, ..default() }),
         RenderTarget::Window(WindowRef::Entity(sandbox_window)),
         Transform::from_xyz(0.0, 0.0, 900.0).looking_at(Vec3::ZERO, Vec3::Y),
         SandboxCamera,
@@ -1114,7 +1162,7 @@ fn setup_ui(
                 .with_children(|canvas| {
                     canvas.spawn((
                         Text::new(
-                            "CARD CREATOR SANDBOX\nClick a card to add it. Drag cards to guide them.\nNumbers bounce · text seeks numbers · artwork nudges nearby cards",
+                            "CARD CREATOR SANDBOX\nRight-drag: look · WASD: fly · E/Q: rise/dive · Shift: boost\nClick a card to add it; drag cards to guide them.\nNumbers bounce · text seeks numbers · artwork nudges nearby cards",
                         ),
                         TextFont { font_size: FontSize::Px(16.0), ..default() },
                         TextColor(Color::srgb(0.78, 0.84, 0.94)),
@@ -1582,25 +1630,73 @@ fn resize_sandbox_camera_viewport(
 
 fn update_sandbox(
     time: Res<'_, Time>,
+    keyboard: Res<'_, ButtonInput<KeyCode>>,
     mouse_buttons: Res<'_, ButtonInput<MouseButton>>,
+    mut mouse_motion: MessageReader<'_, '_, MouseMotion>,
     windows: Query<'_, '_, &Window, With<SandboxWindow>>,
-    cameras: Query<'_, '_, (&Camera, &GlobalTransform), With<SandboxCamera>>,
+    mut cameras: Query<
+        '_,
+        '_,
+        (&Camera, &mut Transform),
+        (With<SandboxCamera>, Without<SandboxObject>),
+    >,
     collection: Res<'_, CardCollection>,
     mut layout: ResMut<'_, SandboxLayout>,
     mut dirty: ResMut<'_, SandboxDirty>,
     mut objects: Query<'_, '_, (Entity, &SandboxObject, &mut Transform)>,
     mut drag: Local<'_, Option<SandboxDrag>>,
+    mut fly: Local<'_, SandboxFlyState>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
-    let Ok((camera, camera_transform)) = cameras.single() else {
+    let Ok((camera, mut camera_transform)) = cameras.single_mut() else {
         return;
     };
+    let mouse_delta = mouse_motion.read().fold(Vec2::ZERO, |sum, event| sum + event.delta);
+    let cursor = window.cursor_position().filter(|position| position.x < window.width() * 0.76);
+    if window.focused && mouse_buttons.pressed(MouseButton::Right) && cursor.is_some() {
+        fly.yaw = (fly.yaw - mouse_delta.x * 0.003).rem_euclid(std::f32::consts::TAU);
+        fly.pitch = (fly.pitch - mouse_delta.y * 0.003).clamp(-1.45, 1.45);
+        camera_transform.rotation =
+            Quat::from_rotation_y(fly.yaw) * Quat::from_rotation_x(fly.pitch);
+    }
+    if window.focused {
+        let mut movement = Vec3::ZERO;
+        let forward = camera_transform.rotation * Vec3::NEG_Z;
+        let right = camera_transform.rotation * Vec3::X;
+        if keyboard.pressed(KeyCode::KeyW) {
+            movement += forward;
+        }
+        if keyboard.pressed(KeyCode::KeyS) {
+            movement -= forward;
+        }
+        if keyboard.pressed(KeyCode::KeyD) {
+            movement += right;
+        }
+        if keyboard.pressed(KeyCode::KeyA) {
+            movement -= right;
+        }
+        if keyboard.pressed(KeyCode::KeyE) {
+            movement += Vec3::Y;
+        }
+        if keyboard.pressed(KeyCode::KeyQ) {
+            movement -= Vec3::Y;
+        }
+        if movement != Vec3::ZERO {
+            let boost =
+                keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
+            let speed = if boost { 900.0 } else { 320.0 };
+            camera_transform.translation +=
+                movement.normalize() * speed * time.delta_secs().min(1.0 / 30.0);
+        }
+    }
+
+    let camera_transform = GlobalTransform::from(*camera_transform);
     let rotation = camera_transform.rotation();
     let normal = rotation * Vec3::Z;
-    let cursor = window.cursor_position().filter(|position| position.x < window.width() * 0.76);
-    let ray = cursor.and_then(|position| camera.viewport_to_world(camera_transform, position).ok());
+    let ray =
+        cursor.and_then(|position| camera.viewport_to_world(&camera_transform, position).ok());
 
     if mouse_buttons.just_pressed(MouseButton::Left) {
         *drag = None;
@@ -2000,7 +2096,12 @@ fn update_game(
     mut game_display: Query<'_, '_, &mut Node, With<GameDisplay>>,
     mut commands: Commands<'_, '_>,
 ) {
-    update_inputs(&mut runtime.inputs, &keyboard);
+    let primary_window_focused = windows.single().is_ok_and(|window| window.focused);
+    if primary_window_focused {
+        update_inputs(&mut runtime.inputs, &keyboard);
+    } else {
+        runtime.inputs = GenesisInputs::default();
+    }
 
     if runtime.error.is_none() {
         let EmulatorRuntime { emulator, renderer, audio, inputs, save_writer, error } =
@@ -2045,7 +2146,7 @@ fn update_game(
 
     let message = if let Some(error) = &runtime.error {
         format!("Emulator error: {error}")
-    } else if keyboard.just_pressed(KeyCode::Space) {
+    } else if primary_window_focused && keyboard.just_pressed(KeyCode::Space) {
         let EmulatorRuntime { emulator, save_writer, .. } = &mut *runtime;
         match collect_visible_sprite(
             emulator,
@@ -2551,11 +2652,13 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_resource(ButtonInput::<MouseButton>::default())
+            .insert_resource(ButtonInput::<KeyCode>::default())
             .insert_resource(CardCollection::default())
             .insert_resource(SandboxLayout::default())
-            .insert_resource(SandboxDirty::default());
-        app.world_mut().spawn((Window::default(), SandboxWindow));
-        app.world_mut().spawn((Camera::default(), GlobalTransform::default(), SandboxCamera));
+            .insert_resource(SandboxDirty::default())
+            .add_message::<MouseMotion>();
+        app.world_mut().spawn((Window { focused: true, ..default() }, SandboxWindow));
+        app.world_mut().spawn((Camera::default(), Transform::default(), SandboxCamera));
         app.add_systems(Update, (resize_sandbox_camera_viewport, update_sandbox).chain());
 
         app.update();
