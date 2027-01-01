@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-bevy = { workspace = true }
+bevy = { workspace = true, features = ["3d"] }
 bincode = { workspace = true }
 clap = { workspace = true }
 env_logger = { workspace = true }

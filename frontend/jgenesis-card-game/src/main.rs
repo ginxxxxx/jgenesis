@@ -1,5 +1,5 @@
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::RenderTarget;
+use bevy::camera::{RenderTarget, Viewport};
 use bevy::image::{Image, ImageSampler};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::picking::hover::Hovered;
@@ -32,6 +32,17 @@ use std::time::Duration;
 const AUDIO_BUFFER_LEN: usize = 16;
 const AUDIO_QUEUE_TARGET: usize = 2048;
 const CARD_COLLECTION_MAGIC: &[u8] = b"JGCARDS2";
+const SANDBOX_LAYOUT_MAGIC_V1: &[u8] = b"JGSANDBOX1";
+const SANDBOX_LAYOUT_MAGIC: &[u8] = b"JGSANDBOX2";
+const SANDBOX_CARD_WIDTH: f32 = 76.0;
+const SANDBOX_CARD_HEIGHT: f32 = 100.0;
+const MAX_SANDBOX_OBJECTS: usize = 128;
+const SANDBOX_MIN_X: f32 = -300.0;
+const SANDBOX_MAX_X: f32 = 300.0;
+const SANDBOX_MIN_Y: f32 = -260.0;
+const SANDBOX_MAX_Y: f32 = 260.0;
+const SANDBOX_MIN_Z: f32 = -140.0;
+const SANDBOX_MAX_Z: f32 = 140.0;
 
 #[derive(Debug, Parser)]
 #[command(about = "Play a Genesis ROM and collect its sprites as cards")]
@@ -50,6 +61,42 @@ struct ScreenTexture {
 struct CardCollection {
     cards: Vec<SpriteCard>,
 }
+
+#[derive(Resource, Clone, Debug, Default, Encode, Decode, PartialEq)]
+struct SandboxLayout {
+    placements: Vec<SandboxPlacement>,
+}
+
+#[derive(Clone, Copy, Debug, Encode, Decode, PartialEq)]
+struct SandboxPlacement {
+    card_index: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    velocity_x: f32,
+    velocity_y: f32,
+    velocity_z: f32,
+}
+
+#[derive(Encode, Decode)]
+struct LegacySandboxLayout {
+    placements: Vec<LegacySandboxPlacement>,
+}
+
+#[derive(Encode, Decode)]
+struct LegacySandboxPlacement {
+    card_index: u32,
+    x: f32,
+    y: f32,
+    velocity_x: f32,
+    velocity_y: f32,
+}
+
+#[derive(Resource, Default)]
+struct SandboxDirty(bool);
+
+#[derive(Resource)]
+struct SandboxScenePath(PathBuf);
 
 #[derive(Component)]
 struct ScoreText;
@@ -84,6 +131,76 @@ struct EmulatorDebugWindow;
 
 #[derive(Component)]
 struct EmulatorDebugViewport;
+
+#[derive(Component)]
+struct SandboxWindow;
+
+#[derive(Component)]
+struct SandboxCamera;
+
+#[derive(Component)]
+struct SandboxCanvas;
+
+#[derive(Component)]
+struct SandboxCardLibrary;
+
+#[derive(Component)]
+struct SandboxLibraryCard {
+    card_index: usize,
+    material: Handle<StandardMaterial>,
+}
+
+#[derive(Component)]
+struct SandboxObject {
+    placement_index: usize,
+}
+
+#[derive(Component)]
+struct SandboxCardBorder {
+    card_index: usize,
+}
+
+#[derive(Component)]
+struct SandboxClearButton;
+
+#[derive(Component)]
+struct SandboxStatusText;
+
+#[derive(Clone, Copy)]
+struct SandboxDrag {
+    entity: Entity,
+    placement_index: usize,
+    pointer_offset: Vec3,
+    plane_origin: Vec3,
+}
+
+#[derive(Resource, Clone)]
+struct SandboxRenderAssets {
+    card_border_mesh: Handle<Mesh>,
+    card_background_mesh: Handle<Mesh>,
+    card_art_mesh: Handle<Mesh>,
+    card_badge_mesh: Handle<Mesh>,
+    world_backdrop_mesh: Handle<Mesh>,
+    world_x_rail_mesh: Handle<Mesh>,
+    world_y_rail_mesh: Handle<Mesh>,
+    world_z_rail_mesh: Handle<Mesh>,
+    text_border_material: Handle<StandardMaterial>,
+    number_border_material: Handle<StandardMaterial>,
+    art_border_material: Handle<StandardMaterial>,
+    card_background_material: Handle<StandardMaterial>,
+    world_frame_material: Handle<StandardMaterial>,
+    world_backdrop_material: Handle<StandardMaterial>,
+}
+
+impl SandboxRenderAssets {
+    fn border_material(&self, kind: CardKind) -> Handle<StandardMaterial> {
+        match kind {
+            CardKind::Text => self.text_border_material.clone(),
+            CardKind::Number => self.number_border_material.clone(),
+            CardKind::Artwork => self.art_border_material.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Encode, Decode, PartialEq, Eq)]
 enum CardKind {
@@ -570,6 +687,16 @@ impl FileSaveWriter {
         let bytes = encode_card_collection(collection)?;
         fs::write(self.card_collection_path(), bytes)
     }
+
+    fn sandbox_layout_path(&self) -> PathBuf {
+        let mut path = self.rom_path.as_os_str().to_os_string();
+        path.push(".sandbox");
+        PathBuf::from(path)
+    }
+
+    fn load_sandbox_layout(&self) -> Result<SandboxLayout, io::Error> {
+        decode_sandbox_layout(&fs::read(self.sandbox_layout_path())?)
+    }
 }
 
 fn decode_card_collection(bytes: &[u8]) -> Result<CardCollection, io::Error> {
@@ -602,6 +729,65 @@ fn encode_card_collection(collection: &CardCollection) -> Result<Vec<u8>, io::Er
     bytes.extend(
         bincode::encode_to_vec(collection, bincode::config::standard())
             .map_err(io::Error::other)?,
+    );
+    Ok(bytes)
+}
+
+fn decode_sandbox_layout(bytes: &[u8]) -> Result<SandboxLayout, io::Error> {
+    let config = bincode::config::standard();
+    let layout = if let Some(payload) = bytes.strip_prefix(SANDBOX_LAYOUT_MAGIC) {
+        let (layout, _): (SandboxLayout, usize) =
+            bincode::decode_from_slice(payload, config).map_err(io::Error::other)?;
+        layout
+    } else if let Some(payload) = bytes.strip_prefix(SANDBOX_LAYOUT_MAGIC_V1) {
+        let (legacy, _): (LegacySandboxLayout, usize) =
+            bincode::decode_from_slice(payload, config).map_err(io::Error::other)?;
+        SandboxLayout {
+            placements: legacy
+                .placements
+                .into_iter()
+                .map(|placement| SandboxPlacement {
+                    card_index: placement.card_index,
+                    x: placement.x + SANDBOX_CARD_WIDTH * 0.5 - 418.0,
+                    y: 380.0 - placement.y - SANDBOX_CARD_HEIGHT * 0.5,
+                    z: 0.0,
+                    velocity_x: placement.velocity_x,
+                    velocity_y: -placement.velocity_y,
+                    velocity_z: 0.0,
+                })
+                .collect(),
+        }
+    } else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid sandbox layout header"));
+    };
+
+    if layout.placements.iter().any(|placement| {
+        !placement.x.is_finite()
+            || !placement.y.is_finite()
+            || !placement.z.is_finite()
+            || !placement.velocity_x.is_finite()
+            || !placement.velocity_y.is_finite()
+            || !placement.velocity_z.is_finite()
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sandbox layout contains non-finite positions or velocities",
+        ));
+    }
+    if layout.placements.len() > MAX_SANDBOX_OBJECTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sandbox layout exceeds the maximum object count",
+        ));
+    }
+
+    Ok(layout)
+}
+
+fn encode_sandbox_layout(layout: &SandboxLayout) -> Result<Vec<u8>, io::Error> {
+    let mut bytes = SANDBOX_LAYOUT_MAGIC.to_vec();
+    bytes.extend(
+        bincode::encode_to_vec(layout, bincode::config::standard()).map_err(io::Error::other)?,
     );
     Ok(bytes)
 }
@@ -655,6 +841,22 @@ fn main() -> anyhow::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => CardCollection::default(),
         Err(error) => return Err(error.into()),
     };
+    let mut sandbox_layout = match save_writer.load_sandbox_layout() {
+        Ok(layout) => layout,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SandboxLayout::default(),
+        Err(error) => return Err(error.into()),
+    };
+    let saved_placement_count = sandbox_layout.placements.len();
+    sandbox_layout.placements.retain(|placement| {
+        let card_exists = (placement.card_index as usize) < card_collection.cards.len();
+        if !card_exists {
+            log::warn!("Skipping sandbox object referencing missing card {}", placement.card_index);
+        }
+        card_exists
+    });
+    let sandbox_layout_needs_save = sandbox_layout.placements.len() != saved_placement_count;
+    let sandbox_scene_path = save_writer.sandbox_layout_path();
+
     let mut emulator = GenesisEmulator::create(
         GenesisHardware::Standalone,
         Some(rom),
@@ -696,19 +898,121 @@ fn main() -> anyhow::Result<()> {
     })
     .insert_resource(ScreenTexture { image: screen_texture, frame_size })
     .insert_resource(card_collection)
+    .insert_resource(sandbox_layout)
+    .insert_resource(SandboxScenePath(sandbox_scene_path.clone()))
+    .insert_resource(SandboxDirty(sandbox_layout_needs_save))
     .add_systems(Startup, setup_ui)
-    .add_systems(Update, (update_game, scroll_card_gallery, scroll_emulator_debug_window))
+    .add_systems(
+        Update,
+        (
+            update_game,
+            scroll_card_gallery,
+            scroll_emulator_debug_window,
+            scroll_sandbox_library,
+            resize_sandbox_camera_viewport,
+            update_sandbox,
+            persist_sandbox_layout,
+        )
+            .chain(),
+    )
     .add_systems(PostUpdate, scroll_to_bottom_after_collect.after(UiSystems::Layout));
     app.run();
 
+    if app.world().resource::<SandboxDirty>().0 {
+        let layout = app.world().resource::<SandboxLayout>();
+        fs::write(&sandbox_scene_path, encode_sandbox_layout(layout)?)?;
+    }
+
     Ok(())
+}
+
+fn create_sandbox_render_assets(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> SandboxRenderAssets {
+    SandboxRenderAssets {
+        card_border_mesh: meshes.add(Rectangle::new(SANDBOX_CARD_WIDTH, SANDBOX_CARD_HEIGHT)),
+        card_background_mesh: meshes
+            .add(Rectangle::new(SANDBOX_CARD_WIDTH - 4.0, SANDBOX_CARD_HEIGHT - 4.0)),
+        card_art_mesh: meshes.add(Rectangle::new(56.0, 56.0)),
+        card_badge_mesh: meshes.add(Rectangle::new(40.0, 4.0)),
+        world_backdrop_mesh: meshes.add(Rectangle::new(
+            SANDBOX_MAX_X - SANDBOX_MIN_X + 40.0,
+            SANDBOX_MAX_Y - SANDBOX_MIN_Y + 40.0,
+        )),
+        world_x_rail_mesh: meshes.add(Cuboid::new(SANDBOX_MAX_X - SANDBOX_MIN_X, 2.0, 2.0)),
+        world_y_rail_mesh: meshes.add(Cuboid::new(2.0, SANDBOX_MAX_Y - SANDBOX_MIN_Y, 2.0)),
+        world_z_rail_mesh: meshes.add(Cuboid::new(2.0, 2.0, SANDBOX_MAX_Z - SANDBOX_MIN_Z)),
+        text_border_material: materials.add(sandbox_unlit_material(CardKind::Text.border_color())),
+        number_border_material: materials
+            .add(sandbox_unlit_material(CardKind::Number.border_color())),
+        art_border_material: materials
+            .add(sandbox_unlit_material(CardKind::Artwork.border_color())),
+        card_background_material: materials
+            .add(sandbox_unlit_material(Color::srgb(0.075, 0.09, 0.13))),
+        world_frame_material: materials.add(sandbox_unlit_material(Color::srgb(0.16, 0.24, 0.34))),
+        world_backdrop_material: materials
+            .add(sandbox_unlit_material(Color::srgb(0.025, 0.04, 0.07))),
+    }
+}
+
+fn sandbox_unlit_material(color: Color) -> StandardMaterial {
+    StandardMaterial { base_color: color, unlit: true, cull_mode: None, ..default() }
+}
+
+fn sandbox_image_material(image: Handle<Image>) -> StandardMaterial {
+    StandardMaterial {
+        base_color_texture: Some(image),
+        unlit: true,
+        cull_mode: None,
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    }
+}
+
+fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAssets) {
+    let center_x = (SANDBOX_MIN_X + SANDBOX_MAX_X) * 0.5;
+    commands.spawn((
+        Mesh3d(assets.world_backdrop_mesh.clone()),
+        MeshMaterial3d(assets.world_backdrop_material.clone()),
+        Transform::from_xyz(center_x, 0.0, SANDBOX_MIN_Z - 8.0),
+    ));
+
+    for z in [SANDBOX_MIN_Z, SANDBOX_MAX_Z] {
+        for y in [SANDBOX_MIN_Y, SANDBOX_MAX_Y] {
+            commands.spawn((
+                Mesh3d(assets.world_x_rail_mesh.clone()),
+                MeshMaterial3d(assets.world_frame_material.clone()),
+                Transform::from_xyz(center_x, y, z),
+            ));
+        }
+        for x in [SANDBOX_MIN_X, SANDBOX_MAX_X] {
+            commands.spawn((
+                Mesh3d(assets.world_y_rail_mesh.clone()),
+                MeshMaterial3d(assets.world_frame_material.clone()),
+                Transform::from_xyz(x, 0.0, z),
+            ));
+        }
+    }
+    for x in [SANDBOX_MIN_X, SANDBOX_MAX_X] {
+        for y in [SANDBOX_MIN_Y, SANDBOX_MAX_Y] {
+            commands.spawn((
+                Mesh3d(assets.world_z_rail_mesh.clone()),
+                MeshMaterial3d(assets.world_frame_material.clone()),
+                Transform::from_xyz(x, y, (SANDBOX_MIN_Z + SANDBOX_MAX_Z) * 0.5),
+            ));
+        }
+    }
 }
 
 fn setup_ui(
     mut commands: Commands<'_, '_>,
     screen: Res<'_, ScreenTexture>,
     collection: Res<'_, CardCollection>,
+    sandbox_layout: Res<'_, SandboxLayout>,
     mut images: ResMut<'_, Assets<Image>>,
+    mut meshes: ResMut<'_, Assets<Mesh>>,
+    mut materials: ResMut<'_, Assets<StandardMaterial>>,
 ) {
     commands.spawn(Camera2d);
     let debug_window = commands
@@ -721,6 +1025,37 @@ fn setup_ui(
         .id();
     let debug_camera =
         commands.spawn((Camera2d, RenderTarget::Window(WindowRef::Entity(debug_window)))).id();
+    let sandbox_window = commands
+        .spawn(Window {
+            title: "jgenesis Card Creator Sandbox".into(),
+            resolution: (1100, 760).into(),
+            ..default()
+        })
+        .insert(SandboxWindow)
+        .id();
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            order: -1,
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.018, 0.028, 0.05)),
+            ..default()
+        },
+        Projection::Perspective(PerspectiveProjection { far: 3000.0, ..default() }),
+        RenderTarget::Window(WindowRef::Entity(sandbox_window)),
+        Transform::from_xyz(0.0, 0.0, 900.0).looking_at(Vec3::ZERO, Vec3::Y),
+        SandboxCamera,
+    ));
+    let sandbox_ui_camera = commands
+        .spawn((
+            Camera2d,
+            Camera { order: 0, clear_color: ClearColorConfig::None, ..default() },
+            RenderTarget::Window(WindowRef::Entity(sandbox_window)),
+        ))
+        .id();
+    let sandbox_assets = create_sandbox_render_assets(&mut meshes, &mut materials);
+    spawn_sandbox_world(&mut commands, &sandbox_assets);
+    commands.insert_resource(sandbox_assets.clone());
+
     commands
         .spawn((
             Node {
@@ -750,6 +1085,119 @@ fn setup_ui(
                 TextColor(Color::srgb(0.74, 0.87, 0.82)),
                 EmulatorDebugText,
             ));
+        });
+
+    let mut sandbox_canvas = None;
+    let mut sandbox_library = None;
+    commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: percent(100),
+                flex_direction: FlexDirection::Row,
+                ..default()
+            },
+            UiTargetCamera(sandbox_ui_camera),
+        ))
+        .with_children(|root| {
+            sandbox_canvas = Some(
+                root.spawn((
+                    Node {
+                        width: percent(76),
+                        height: percent(100),
+                        position_type: PositionType::Relative,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    SandboxCanvas,
+                ))
+                .with_children(|canvas| {
+                    canvas.spawn((
+                        Text::new(
+                            "CARD CREATOR SANDBOX\nClick a card to add it. Drag cards to guide them.\nNumbers bounce · text seeks numbers · artwork nudges nearby cards",
+                        ),
+                        TextFont { font_size: FontSize::Px(16.0), ..default() },
+                        TextColor(Color::srgb(0.78, 0.84, 0.94)),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(18),
+                            top: px(16),
+                            ..default()
+                        },
+                    ));
+                })
+                .id(),
+            );
+
+            root.spawn((
+                Node {
+                    width: percent(24),
+                    height: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(10),
+                    padding: UiRect::all(px(14)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.09, 0.11, 0.16)),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    Text::new("CARD LIBRARY"),
+                    TextFont { font_size: FontSize::Px(20.0), ..default() },
+                    TextColor(Color::srgb(0.98, 0.76, 0.33)),
+                ));
+                panel
+                    .spawn((
+                        Button,
+                        Hovered::default(),
+                        SandboxClearButton,
+                        observe(clear_sandbox),
+                        Node {
+                            width: percent(100),
+                            height: px(36),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.16, 0.19, 0.27)),
+                        BorderColor::all(Color::srgb(0.34, 0.39, 0.5)),
+                        children![(
+                            Text::new("CLEAR CANVAS"),
+                            TextFont { font_size: FontSize::Px(12.0), ..default() },
+                            TextColor(Color::WHITE),
+                        )],
+                    ));
+                panel.spawn((
+                        Text::new(if collection.cards.is_empty() {
+                            "No cards yet. Collect sprites in the main window with Space."
+                        } else {
+                            "Click a card to add it. Drag to guide it. Scenes autosave with the ROM."
+                        }),
+                    TextFont { font_size: FontSize::Px(11.0), ..default() },
+                    TextColor(Color::srgb(0.74, 0.79, 0.88)),
+                    SandboxStatusText,
+                ));
+                sandbox_library = Some(
+                    panel
+                        .spawn((
+                            Node {
+                                width: percent(100),
+                                flex_grow: 1.0,
+                                flex_basis: px(0),
+                                min_height: px(0),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(8),
+                                overflow: Overflow::scroll_y(),
+                                ..default()
+                            },
+                            ScrollPosition::default(),
+                            SandboxCardLibrary,
+                        ))
+                        .id(),
+                );
+            });
         });
 
     let mut gallery_entity = None;
@@ -855,21 +1303,589 @@ fn setup_ui(
             ));
         });
 
-    if let Some(gallery) = gallery_entity {
-        for (index, card) in collection.cards.iter().enumerate() {
+    let card_assets: Vec<_> = collection
+        .cards
+        .iter()
+        .map(|card| {
             let mut image = image_from_pixels(
                 FrameSize { width: card.width, height: card.height },
                 &card.artwork,
             );
             image.sampler = ImageSampler::nearest();
-            spawn_card_widget(&mut commands, gallery, images.add(image), index, card);
+            let image = images.add(image);
+            let material = materials.add(sandbox_image_material(image.clone()));
+            (image, material)
+        })
+        .collect();
+
+    for (index, (card, (image, material))) in collection.cards.iter().zip(&card_assets).enumerate()
+    {
+        if let Some(gallery) = gallery_entity {
+            spawn_card_widget(&mut commands, gallery, image.clone(), index, card);
         }
+        if let Some(library) = sandbox_library {
+            spawn_sandbox_library_card(
+                &mut commands,
+                library,
+                image.clone(),
+                material.clone(),
+                index,
+                card,
+            );
+        }
+    }
+
+    if sandbox_canvas.is_some() {
+        for (placement_index, placement) in sandbox_layout.placements.iter().enumerate() {
+            let card_index = placement.card_index as usize;
+            if let (Some(card), Some((_, material))) =
+                (collection.cards.get(card_index), card_assets.get(card_index))
+            {
+                spawn_sandbox_object(
+                    &mut commands,
+                    &sandbox_assets,
+                    material.clone(),
+                    card,
+                    placement_index,
+                    placement,
+                    Quat::IDENTITY,
+                );
+            }
+        }
+    }
+}
+
+fn spawn_sandbox_library_card(
+    commands: &mut Commands<'_, '_>,
+    library: Entity,
+    image: Handle<Image>,
+    material: Handle<StandardMaterial>,
+    card_index: usize,
+    card: &SpriteCard,
+) {
+    let classification = card.classification();
+    commands.entity(library).with_children(|parent| {
+        parent.spawn((
+            Button,
+            Hovered::default(),
+            SandboxLibraryCard { card_index, material },
+            observe(spawn_sandbox_card),
+            Node {
+                width: percent(100),
+                min_height: px(62),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(10),
+                padding: UiRect::all(px(6)),
+                border: UiRect::all(px(2)),
+                border_radius: BorderRadius::all(px(4)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.16, 0.19, 0.27)),
+            BorderColor::all(classification.border_color()),
+            children![
+                (
+                    ImageNode { image, image_mode: NodeImageMode::Stretch, ..default() },
+                    Node { width: px(46), height: px(46), ..default() },
+                ),
+                (
+                    Node { flex_direction: FlexDirection::Column, row_gap: px(3), ..default() },
+                    children![
+                        (
+                            Text::new(format!("CARD {:03}", card_index + 1)),
+                            TextFont { font_size: FontSize::Px(12.0), ..default() },
+                            TextColor(Color::WHITE),
+                        ),
+                        (
+                            Text::new(card.classification_label()),
+                            TextFont { font_size: FontSize::Px(10.0), ..default() },
+                            TextColor(classification.border_color()),
+                            CardClassificationLabel { card_index },
+                        ),
+                    ],
+                ),
+            ],
+        ));
+    });
+}
+
+fn spawn_sandbox_object(
+    commands: &mut Commands<'_, '_>,
+    assets: &SandboxRenderAssets,
+    image_material: Handle<StandardMaterial>,
+    card: &SpriteCard,
+    placement_index: usize,
+    placement: &SandboxPlacement,
+    billboard_rotation: Quat,
+) {
+    let border_material = assets.border_material(card.classification());
+    commands
+        .spawn((
+            SandboxObject { placement_index },
+            Transform::from_translation(Vec3::new(placement.x, placement.y, placement.z))
+                .with_rotation(billboard_rotation),
+            Visibility::Visible,
+        ))
+        .with_children(|card| {
+            card.spawn((
+                SandboxCardBorder { card_index: placement.card_index as usize },
+                Mesh3d(assets.card_border_mesh.clone()),
+                MeshMaterial3d(border_material.clone()),
+            ));
+            card.spawn((
+                Mesh3d(assets.card_background_mesh.clone()),
+                MeshMaterial3d(assets.card_background_material.clone()),
+                Transform::from_xyz(0.0, 0.0, 1.0),
+            ));
+            card.spawn((
+                Mesh3d(assets.card_art_mesh.clone()),
+                MeshMaterial3d(image_material),
+                Transform::from_xyz(0.0, 7.0, 2.0),
+            ));
+            card.spawn((
+                SandboxCardBorder { card_index: placement.card_index as usize },
+                Mesh3d(assets.card_badge_mesh.clone()),
+                MeshMaterial3d(border_material),
+                Transform::from_xyz(0.0, -42.0, 2.0),
+            ));
+        });
+}
+
+fn spawn_sandbox_card(
+    activate: On<'_, '_, Activate>,
+    mut commands: Commands<'_, '_>,
+    library_cards: Query<'_, '_, &SandboxLibraryCard>,
+    collection: Res<'_, CardCollection>,
+    render_assets: Res<'_, SandboxRenderAssets>,
+    mut layout: ResMut<'_, SandboxLayout>,
+    mut dirty: ResMut<'_, SandboxDirty>,
+    mut status: Query<'_, '_, &mut Text, With<SandboxStatusText>>,
+) {
+    let Ok(library_card) = library_cards.get(activate.event_target()) else {
+        return;
+    };
+    let Some(card) = collection.cards.get(library_card.card_index) else {
+        log::error!("Sandbox library references missing card {}", library_card.card_index);
+        return;
+    };
+    if layout.placements.len() >= MAX_SANDBOX_OBJECTS {
+        if let Ok(mut text) = status.single_mut() {
+            **text = format!("Canvas limit reached ({MAX_SANDBOX_OBJECTS}). Clear it to add more.");
+        }
+        return;
+    }
+    let Ok(card_index) = u32::try_from(library_card.card_index) else {
+        log::error!("Card index {} cannot be saved in sandbox layout", library_card.card_index);
+        return;
+    };
+
+    let placement_index = layout.placements.len();
+    let column = placement_index % 7;
+    let row = (placement_index / 7) % 5;
+    let angle = placement_index as f32 * 2.399_963_1;
+    let speed = match card.classification() {
+        CardKind::Number => 62.0,
+        CardKind::Text => 24.0,
+        CardKind::Artwork => 38.0,
+    };
+    let placement = SandboxPlacement {
+        card_index,
+        x: SANDBOX_MIN_X
+            + SANDBOX_CARD_WIDTH * 0.5
+            + column as f32 * (SANDBOX_MAX_X - SANDBOX_MIN_X - SANDBOX_CARD_WIDTH) / 6.0,
+        y: SANDBOX_MAX_Y - SANDBOX_CARD_HEIGHT * 0.5 - row as f32 * 100.0,
+        z: SANDBOX_MIN_Z + 40.0 + (placement_index % 6) as f32 * 40.0,
+        velocity_x: angle.cos() * speed,
+        velocity_y: angle.sin() * speed,
+        velocity_z: (angle * 0.7).cos() * 18.0,
+    };
+    layout.placements.push(placement);
+    dirty.0 = true;
+    if let Ok(mut text) = status.single_mut() {
+        **text = format!("Added CARD {:03} to the canvas.", library_card.card_index + 1);
+    }
+    spawn_sandbox_object(
+        &mut commands,
+        &render_assets,
+        library_card.material.clone(),
+        card,
+        placement_index,
+        &placement,
+        Quat::IDENTITY,
+    );
+}
+
+fn clear_sandbox(
+    _: On<'_, '_, Activate>,
+    mut commands: Commands<'_, '_>,
+    objects: Query<'_, '_, Entity, With<SandboxObject>>,
+    mut layout: ResMut<'_, SandboxLayout>,
+    mut dirty: ResMut<'_, SandboxDirty>,
+    mut status: Query<'_, '_, &mut Text, With<SandboxStatusText>>,
+) {
+    for entity in &objects {
+        commands.entity(entity).despawn();
+    }
+    layout.placements.clear();
+    dirty.0 = true;
+    if let Ok(mut text) = status.single_mut() {
+        **text = "Canvas cleared.".to_owned();
+    }
+}
+
+fn scroll_sandbox_library(
+    mut mouse_wheel: MessageReader<'_, '_, MouseWheel>,
+    windows: Query<'_, '_, (Entity, &Window), With<SandboxWindow>>,
+    mut library: Query<
+        '_,
+        '_,
+        (&mut ScrollPosition, &ComputedNode, &UiGlobalTransform),
+        With<SandboxCardLibrary>,
+    >,
+) {
+    let Ok((window_entity, window)) = windows.single() else {
+        return;
+    };
+    let events: Vec<_> =
+        mouse_wheel.read().filter(|event| event.window == window_entity).copied().collect();
+    if events.is_empty() {
+        return;
+    }
+    let Some(cursor_position) = window.physical_cursor_position() else {
+        return;
+    };
+    let Ok((mut scroll_position, computed, transform)) = library.single_mut() else {
+        return;
+    };
+    scroll_viewport(&events, &mut scroll_position, computed, transform, cursor_position);
+}
+
+fn resize_sandbox_camera_viewport(
+    windows: Query<'_, '_, &Window, With<SandboxWindow>>,
+    mut cameras: Query<'_, '_, &mut Camera, With<SandboxCamera>>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Ok(mut camera) = cameras.single_mut() else {
+        return;
+    };
+    camera.viewport = Some(Viewport {
+        physical_position: UVec2::ZERO,
+        physical_size: UVec2::new(
+            ((window.physical_width() as f32 * 0.76).round() as u32).max(1),
+            window.physical_height().max(1),
+        ),
+        depth: 0.0..1.0,
+    });
+}
+
+fn update_sandbox(
+    time: Res<'_, Time>,
+    mouse_buttons: Res<'_, ButtonInput<MouseButton>>,
+    windows: Query<'_, '_, &Window, With<SandboxWindow>>,
+    cameras: Query<'_, '_, (&Camera, &GlobalTransform), With<SandboxCamera>>,
+    collection: Res<'_, CardCollection>,
+    mut layout: ResMut<'_, SandboxLayout>,
+    mut dirty: ResMut<'_, SandboxDirty>,
+    mut objects: Query<'_, '_, (Entity, &SandboxObject, &mut Transform)>,
+    mut drag: Local<'_, Option<SandboxDrag>>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Ok((camera, camera_transform)) = cameras.single() else {
+        return;
+    };
+    let rotation = camera_transform.rotation();
+    let normal = rotation * Vec3::Z;
+    let cursor = window.cursor_position().filter(|position| position.x < window.width() * 0.76);
+    let ray = cursor.and_then(|position| camera.viewport_to_world(camera_transform, position).ok());
+
+    if mouse_buttons.just_pressed(MouseButton::Left) {
+        *drag = None;
+        if let Some(ray) = ray {
+            let mut closest = None;
+            for (entity, object, transform) in &mut objects {
+                let Some((hit, distance)) =
+                    intersect_sandbox_plane(&ray, transform.translation, normal)
+                else {
+                    continue;
+                };
+                let card_local = transform.rotation.inverse() * (hit - transform.translation);
+                if card_local.x.abs() > SANDBOX_CARD_WIDTH * 0.5
+                    || card_local.y.abs() > SANDBOX_CARD_HEIGHT * 0.5
+                {
+                    continue;
+                }
+                if closest.is_none_or(|(_, _, _, closest_distance)| distance < closest_distance) {
+                    closest = Some((entity, object.placement_index, hit, distance));
+                }
+            }
+            if let Some((entity, placement_index, hit, _)) = closest {
+                let Some(placement) = layout.placements.get(placement_index) else {
+                    return;
+                };
+                let card_position = Vec3::new(placement.x, placement.y, placement.z);
+                *drag = Some(SandboxDrag {
+                    entity,
+                    placement_index,
+                    pointer_offset: card_position - hit,
+                    plane_origin: card_position,
+                });
+            }
+        }
+    }
+
+    if (mouse_buttons.pressed(MouseButton::Left) || mouse_buttons.just_released(MouseButton::Left))
+        && let (Some(drag_state), Some(ray)) = (*drag, ray)
+        && let Some((hit, _)) = intersect_sandbox_plane(&ray, drag_state.plane_origin, normal)
+    {
+        let mut position = hit + drag_state.pointer_offset;
+        clamp_sandbox_position(&mut position);
+        if let Some(placement) = layout.placements.get_mut(drag_state.placement_index) {
+            placement.x = position.x;
+            placement.y = position.y;
+            placement.z = position.z;
+            dirty.0 = true;
+        }
+    }
+
+    if mouse_buttons.just_released(MouseButton::Left) {
+        *drag = None;
+    }
+
+    let dragged_placement = drag.map(|state| state.placement_index);
+    if advance_sandbox(
+        &mut layout,
+        &collection,
+        time.delta_secs().min(1.0 / 30.0),
+        dragged_placement,
+    ) {
+        dirty.0 = true;
+    }
+
+    for (entity, object, mut transform) in &mut objects {
+        if let Some(placement) = layout.placements.get(object.placement_index) {
+            transform.translation = Vec3::new(placement.x, placement.y, placement.z);
+            transform.rotation = rotation;
+        }
+        if Some(entity) == drag.map(|state| state.entity) {
+            transform.rotation = rotation;
+        }
+    }
+}
+
+fn intersect_sandbox_plane(ray: &Ray3d, origin: Vec3, normal: Vec3) -> Option<(Vec3, f32)> {
+    let direction = *ray.direction;
+    let denominator = direction.dot(normal);
+    if denominator.abs() <= f32::EPSILON {
+        return None;
+    }
+    let distance = (origin - ray.origin).dot(normal) / denominator;
+    (distance > 0.0).then(|| (ray.get_point(distance), distance))
+}
+
+fn clamp_sandbox_position(position: &mut Vec3) {
+    position.x = position
+        .x
+        .clamp(SANDBOX_MIN_X + SANDBOX_CARD_WIDTH * 0.5, SANDBOX_MAX_X - SANDBOX_CARD_WIDTH * 0.5);
+    position.y = position.y.clamp(
+        SANDBOX_MIN_Y + SANDBOX_CARD_HEIGHT * 0.5,
+        SANDBOX_MAX_Y - SANDBOX_CARD_HEIGHT * 0.5,
+    );
+    position.z = position.z.clamp(SANDBOX_MIN_Z, SANDBOX_MAX_Z);
+}
+
+fn advance_sandbox(
+    layout: &mut SandboxLayout,
+    collection: &CardCollection,
+    delta: f32,
+    dragged_placement: Option<usize>,
+) -> bool {
+    if delta <= 0.0 || layout.placements.is_empty() {
+        return false;
+    }
+
+    let classifications: Vec<_> = layout
+        .placements
+        .iter()
+        .map(|placement| {
+            collection
+                .cards
+                .get(placement.card_index as usize)
+                .map(SpriteCard::classification)
+                .unwrap_or(CardKind::Artwork)
+        })
+        .collect();
+    let mut positions: Vec<_> = layout
+        .placements
+        .iter()
+        .map(|placement| Vec3::new(placement.x, placement.y, placement.z))
+        .collect();
+
+    for index in 0..layout.placements.len() {
+        if Some(index) == dragged_placement {
+            continue;
+        }
+        let classification = classifications[index];
+        let mut acceleration = Vec3::ZERO;
+        match classification {
+            CardKind::Text => {
+                let nearest_number = classifications
+                    .iter()
+                    .enumerate()
+                    .filter(|(other_index, other_kind)| {
+                        *other_index != index && **other_kind == CardKind::Number
+                    })
+                    .min_by(|(left_index, _), (right_index, _)| {
+                        let position = positions[index];
+                        let left_distance = positions[*left_index].distance_squared(position);
+                        let right_distance = positions[*right_index].distance_squared(position);
+                        left_distance.total_cmp(&right_distance)
+                    });
+                if let Some((number_index, _)) = nearest_number {
+                    let direction = positions[number_index] - positions[index];
+                    acceleration += direction.normalize_or_zero() * 36.0;
+                }
+            }
+            CardKind::Artwork => {
+                for (other_index, other_position) in positions.iter().enumerate() {
+                    if other_index == index {
+                        continue;
+                    }
+                    let away = positions[index] - *other_position;
+                    let distance = away.length();
+                    if distance > 0.0 && distance < 180.0 {
+                        acceleration += away / distance * (180.0 - distance) * 0.65;
+                    }
+                }
+            }
+            CardKind::Number => {}
+        }
+
+        let placement = layout.placements[index];
+        let mut velocity =
+            Vec3::new(placement.velocity_x, placement.velocity_y, placement.velocity_z);
+        velocity += acceleration * delta;
+        let max_speed = match classification {
+            CardKind::Number => 76.0,
+            CardKind::Text => 44.0,
+            CardKind::Artwork => 42.0,
+        };
+        if velocity.length() > max_speed {
+            velocity = velocity.normalize() * max_speed;
+        }
+        positions[index] += velocity * delta;
+        layout.placements[index].velocity_x = velocity.x;
+        layout.placements[index].velocity_y = velocity.y;
+        layout.placements[index].velocity_z = velocity.z;
+    }
+
+    let min_position = Vec3::new(SANDBOX_MIN_X + 38.0, SANDBOX_MIN_Y + 50.0, SANDBOX_MIN_Z);
+    let max_position = Vec3::new(SANDBOX_MAX_X - 38.0, SANDBOX_MAX_Y - 50.0, SANDBOX_MAX_Z);
+    for (index, (placement, position)) in
+        layout.placements.iter_mut().zip(&mut positions).enumerate()
+    {
+        if Some(index) == dragged_placement {
+            continue;
+        }
+        bounce_axis(&mut position.x, &mut placement.velocity_x, min_position.x, max_position.x);
+        bounce_axis(&mut position.y, &mut placement.velocity_y, min_position.y, max_position.y);
+        bounce_axis(&mut position.z, &mut placement.velocity_z, min_position.z, max_position.z);
+    }
+
+    for first in 0..positions.len() {
+        for second in first + 1..positions.len() {
+            if Some(first) == dragged_placement || Some(second) == dragged_placement {
+                continue;
+            }
+            let difference = positions[second] - positions[first];
+            let distance = difference.length();
+            if distance >= 70.0 {
+                continue;
+            }
+            let normal = difference.normalize_or_zero();
+            if normal == Vec3::ZERO {
+                continue;
+            }
+            let overlap = (70.0 - distance) * 0.5;
+            positions[first] -= normal * overlap;
+            positions[second] += normal * overlap;
+
+            let first_velocity = Vec3::new(
+                layout.placements[first].velocity_x,
+                layout.placements[first].velocity_y,
+                layout.placements[first].velocity_z,
+            );
+            let second_velocity = Vec3::new(
+                layout.placements[second].velocity_x,
+                layout.placements[second].velocity_y,
+                layout.placements[second].velocity_z,
+            );
+            let relative_speed = (second_velocity - first_velocity).dot(normal);
+            if relative_speed < 0.0 {
+                let impulse = normal * relative_speed;
+                layout.placements[first].velocity_x += impulse.x;
+                layout.placements[first].velocity_y += impulse.y;
+                layout.placements[first].velocity_z += impulse.z;
+                layout.placements[second].velocity_x -= impulse.x;
+                layout.placements[second].velocity_y -= impulse.y;
+                layout.placements[second].velocity_z -= impulse.z;
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (index, (placement, mut position)) in
+        layout.placements.iter_mut().zip(positions).enumerate()
+    {
+        if Some(index) == dragged_placement {
+            continue;
+        }
+        clamp_sandbox_position(&mut position);
+        changed |=
+            placement.x != position.x || placement.y != position.y || placement.z != position.z;
+        placement.x = position.x;
+        placement.y = position.y;
+        placement.z = position.z;
+    }
+    changed
+}
+
+fn bounce_axis(position: &mut f32, velocity: &mut f32, minimum: f32, maximum: f32) {
+    if *position <= minimum {
+        *position = minimum;
+        *velocity = velocity.abs();
+    } else if *position >= maximum {
+        *position = maximum;
+        *velocity = -velocity.abs();
+    }
+}
+
+fn persist_sandbox_layout(
+    time: Res<'_, Time>,
+    path: Res<'_, SandboxScenePath>,
+    layout: Res<'_, SandboxLayout>,
+    mut dirty: ResMut<'_, SandboxDirty>,
+    mut timer: Local<'_, Option<Timer>>,
+) {
+    if !dirty.0 {
+        return;
+    }
+    let timer = timer.get_or_insert_with(|| Timer::from_seconds(1.0, TimerMode::Repeating));
+    if !timer.tick(time.delta()).just_finished() {
+        return;
+    }
+    match encode_sandbox_layout(&layout).and_then(|bytes| fs::write(&path.0, bytes)) {
+        Ok(()) => dirty.0 = false,
+        Err(error) => log::error!("Failed to save card creator sandbox: {error}"),
     }
 }
 
 fn scroll_card_gallery(
     mut mouse_wheel: MessageReader<'_, '_, MouseWheel>,
-    windows: Query<'_, '_, &Window, With<PrimaryWindow>>,
+    windows: Query<'_, '_, (Entity, &Window), With<PrimaryWindow>>,
     mut gallery: Query<
         '_,
         '_,
@@ -877,10 +1893,11 @@ fn scroll_card_gallery(
         With<CardGallery>,
     >,
 ) {
-    let Ok(window) = windows.single() else {
+    let Ok((window_entity, window)) = windows.single() else {
         return;
     };
-    let events: Vec<_> = mouse_wheel.read().copied().collect();
+    let events: Vec<_> =
+        mouse_wheel.read().filter(|event| event.window == window_entity).copied().collect();
     if events.is_empty() {
         return;
     }
@@ -958,6 +1975,7 @@ fn update_game(
     mut collection: ResMut<'_, CardCollection>,
     mut screen: ResMut<'_, ScreenTexture>,
     mut images: ResMut<'_, Assets<Image>>,
+    mut materials: ResMut<'_, Assets<StandardMaterial>>,
     mut score_text: Query<
         '_,
         '_,
@@ -977,6 +1995,7 @@ fn update_game(
         (With<EmulatorDebugText>, Without<ScoreText>, Without<StatusText>),
     >,
     gallery: Query<'_, '_, Entity, With<CardGallery>>,
+    sandbox_library: Query<'_, '_, Entity, With<SandboxCardLibrary>>,
     windows: Query<'_, '_, &Window, With<PrimaryWindow>>,
     mut game_display: Query<'_, '_, &mut Node, With<GameDisplay>>,
     mut commands: Commands<'_, '_>,
@@ -1033,7 +2052,9 @@ fn update_game(
             save_writer,
             &mut collection,
             &mut images,
+            &mut materials,
             gallery.iter().next(),
+            sandbox_library.iter().next(),
             &mut commands,
         ) {
             Ok(message) => message,
@@ -1110,7 +2131,9 @@ fn collect_visible_sprite(
     save_writer: &mut FileSaveWriter,
     collection: &mut CardCollection,
     images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
     gallery: Option<Entity>,
+    sandbox_library: Option<Entity>,
     commands: &mut Commands<'_, '_>,
 ) -> Result<String, io::Error> {
     let debug_state = emulator.vdp_debug_state();
@@ -1154,10 +2177,22 @@ fn collect_visible_sprite(
         image_from_pixels(FrameSize { width: card.width, height: card.height }, &card.artwork);
     image.sampler = ImageSampler::nearest();
     let image_handle = images.add(image);
+    let image_material = materials.add(sandbox_image_material(image_handle.clone()));
+    let card_index = collection.cards.len() - 1;
 
     if let Some(gallery) = gallery {
-        spawn_card_widget(commands, gallery, image_handle, collection.cards.len() - 1, &card);
+        spawn_card_widget(commands, gallery, image_handle.clone(), card_index, &card);
         commands.entity(gallery).insert(ScrollToBottom);
+    }
+    if let Some(library) = sandbox_library {
+        spawn_sandbox_library_card(
+            commands,
+            library,
+            image_handle,
+            image_material,
+            card_index,
+            &card,
+        );
     }
 
     Ok(format!("Collected sprite tile {:03X} (+1 point).", card.tile_number))
@@ -1224,7 +2259,19 @@ fn cycle_card_classification(
     activate: On<'_, '_, Activate>,
     mut collection: ResMut<'_, CardCollection>,
     runtime: NonSendMut<'_, EmulatorRuntime>,
-    mut card_widgets: Query<'_, '_, (&CardWidget, &mut BorderColor)>,
+    render_assets: Res<'_, SandboxRenderAssets>,
+    mut card_widgets: Query<'_, '_, (&CardWidget, &mut BorderColor), Without<SandboxLibraryCard>>,
+    mut sandbox_library_cards: Query<
+        '_,
+        '_,
+        (&SandboxLibraryCard, &mut BorderColor),
+        Without<CardWidget>,
+    >,
+    mut sandbox_card_borders: Query<
+        '_,
+        '_,
+        (&SandboxCardBorder, &mut MeshMaterial3d<StandardMaterial>),
+    >,
     mut category_labels: Query<'_, '_, (&CardClassificationLabel, &mut Text)>,
 ) {
     let Ok((widget, mut border_color)) = card_widgets.get_mut(activate.event_target()) else {
@@ -1246,10 +2293,19 @@ fn cycle_card_classification(
     let card = &collection.cards[card_index];
     let classification = card.classification();
     *border_color = BorderColor::all(classification.border_color());
+    for (library_card, mut border_color) in &mut sandbox_library_cards {
+        if library_card.card_index == card_index {
+            *border_color = BorderColor::all(classification.border_color());
+        }
+    }
+    for (sandbox_border, mut material) in &mut sandbox_card_borders {
+        if sandbox_border.card_index == card_index {
+            *material = MeshMaterial3d(render_assets.border_material(classification));
+        }
+    }
     for (label, mut text) in &mut category_labels {
         if label.card_index == card_index {
             **text = card.classification_label();
-            break;
         }
     }
 }
@@ -1386,6 +2442,123 @@ mod tests {
         let save_writer = FileSaveWriter { rom_path: PathBuf::from("game.cards") };
 
         assert_eq!(save_writer.card_collection_path(), PathBuf::from("game.cards.cards"));
+        assert_eq!(save_writer.sandbox_layout_path(), PathBuf::from("game.cards.sandbox"));
+    }
+
+    #[test]
+    fn sandbox_layout_roundtrips_and_rejects_non_finite_values() {
+        let layout = SandboxLayout {
+            placements: vec![SandboxPlacement {
+                card_index: 3,
+                x: 120.5,
+                y: 84.25,
+                z: -22.0,
+                velocity_x: -12.0,
+                velocity_y: 8.0,
+                velocity_z: 4.0,
+            }],
+        };
+        let encoded = encode_sandbox_layout(&layout).unwrap();
+        assert_eq!(decode_sandbox_layout(&encoded).unwrap(), layout);
+
+        let invalid = SandboxLayout {
+            placements: vec![SandboxPlacement { x: f32::NAN, ..layout.placements[0] }],
+        };
+        let encoded = encode_sandbox_layout(&invalid).unwrap();
+        assert_eq!(decode_sandbox_layout(&encoded).unwrap_err().kind(), io::ErrorKind::InvalidData,);
+    }
+
+    #[test]
+    fn legacy_sandbox_layouts_migrate_to_billboard_world_coordinates() {
+        let legacy = LegacySandboxLayout {
+            placements: vec![LegacySandboxPlacement {
+                card_index: 2,
+                x: 12.0,
+                y: 72.0,
+                velocity_x: 30.0,
+                velocity_y: -10.0,
+            }],
+        };
+        let mut encoded = SANDBOX_LAYOUT_MAGIC_V1.to_vec();
+        encoded.extend(bincode::encode_to_vec(legacy, bincode::config::standard()).unwrap());
+
+        let layout = decode_sandbox_layout(&encoded).unwrap();
+        let placement = layout.placements[0];
+        assert_eq!(placement.card_index, 2);
+        assert_eq!(placement.x, -368.0);
+        assert_eq!(placement.y, 258.0);
+        assert_eq!(placement.z, 0.0);
+        assert_eq!(placement.velocity_x, 30.0);
+        assert_eq!(placement.velocity_y, 10.0);
+        assert_eq!(placement.velocity_z, 0.0);
+    }
+
+    #[test]
+    fn sandbox_text_seeks_numbers_and_number_cards_bounce() {
+        let collection =
+            CardCollection { cards: vec![pixel_text_card("42"), pixel_text_card("A")] };
+        let mut layout = SandboxLayout {
+            placements: vec![
+                SandboxPlacement {
+                    card_index: 0,
+                    x: 150.0,
+                    y: 0.0,
+                    z: 0.0,
+                    velocity_x: 0.0,
+                    velocity_y: 0.0,
+                    velocity_z: 0.0,
+                },
+                SandboxPlacement {
+                    card_index: 1,
+                    x: 20.0,
+                    y: 0.0,
+                    z: 0.0,
+                    velocity_x: 0.0,
+                    velocity_y: 0.0,
+                    velocity_z: 0.0,
+                },
+            ],
+        };
+
+        advance_sandbox(&mut layout, &collection, 0.1, None);
+        assert!(layout.placements[1].x > 20.0);
+
+        layout.placements[0] =
+            SandboxPlacement { x: SANDBOX_MAX_X - 39.0, velocity_x: 100.0, ..layout.placements[0] };
+        advance_sandbox(&mut layout, &collection, 0.1, None);
+        assert_eq!(layout.placements[0].x, SANDBOX_MAX_X - SANDBOX_CARD_WIDTH * 0.5);
+        assert!(layout.placements[0].velocity_x < 0.0);
+
+        layout.placements[0] =
+            SandboxPlacement { z: SANDBOX_MAX_Z - 1.0, velocity_z: 100.0, ..layout.placements[0] };
+        advance_sandbox(&mut layout, &collection, 0.1, None);
+        assert_eq!(layout.placements[0].z, SANDBOX_MAX_Z);
+        assert!(layout.placements[0].velocity_z < 0.0);
+    }
+
+    #[test]
+    fn sandbox_pointer_rays_intersect_billboard_planes() {
+        let ray = Ray3d::new(Vec3::new(25.0, -10.0, 100.0), Dir3::NEG_Z);
+
+        assert_eq!(
+            intersect_sandbox_plane(&ray, Vec3::ZERO, Vec3::Z),
+            Some((Vec3::new(25.0, -10.0, 0.0), 100.0)),
+        );
+    }
+
+    #[test]
+    fn sandbox_camera_and_drag_systems_initialize_without_query_conflicts() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(ButtonInput::<MouseButton>::default())
+            .insert_resource(CardCollection::default())
+            .insert_resource(SandboxLayout::default())
+            .insert_resource(SandboxDirty::default());
+        app.world_mut().spawn((Window::default(), SandboxWindow));
+        app.world_mut().spawn((Camera::default(), GlobalTransform::default(), SandboxCamera));
+        app.add_systems(Update, (resize_sandbox_camera_viewport, update_sandbox).chain());
+
+        app.update();
     }
 
     #[test]
