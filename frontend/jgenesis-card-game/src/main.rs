@@ -37,12 +37,12 @@ const SANDBOX_LAYOUT_MAGIC: &[u8] = b"JGSANDBOX2";
 const SANDBOX_CARD_WIDTH: f32 = 76.0;
 const SANDBOX_CARD_HEIGHT: f32 = 100.0;
 const MAX_SANDBOX_OBJECTS: usize = 128;
-const SANDBOX_MIN_X: f32 = -300.0;
-const SANDBOX_MAX_X: f32 = 300.0;
-const SANDBOX_MIN_Y: f32 = -260.0;
-const SANDBOX_MAX_Y: f32 = 260.0;
-const SANDBOX_MIN_Z: f32 = -140.0;
-const SANDBOX_MAX_Z: f32 = 140.0;
+const SANDBOX_MIN_X: f32 = -900.0;
+const SANDBOX_MAX_X: f32 = 900.0;
+const SANDBOX_MIN_Y: f32 = -780.0;
+const SANDBOX_MAX_Y: f32 = 780.0;
+const SANDBOX_MIN_Z: f32 = -420.0;
+const SANDBOX_MAX_Z: f32 = 420.0;
 
 #[derive(Debug, Parser)]
 #[command(about = "Play a Genesis ROM and collect its sprites as cards")]
@@ -165,6 +165,18 @@ struct SandboxClearButton;
 
 #[derive(Component)]
 struct SandboxStatusText;
+
+#[derive(Resource, Clone, Copy)]
+struct SandboxMapRoot(Entity);
+
+#[derive(Component)]
+struct SandboxMapMarker(SandboxMapMarkerKind);
+
+#[derive(Clone, Copy)]
+enum SandboxMapMarkerKind {
+    Camera,
+    Card(usize),
+}
 
 #[derive(Clone, Copy)]
 struct SandboxDrag {
@@ -995,7 +1007,7 @@ fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAs
         Transform::from_xyz(center_x, 0.0, SANDBOX_MIN_Z - 8.0),
     ));
 
-    for index in 1..8 {
+    for index in 1..24 {
         let y = SANDBOX_MIN_Y + (SANDBOX_MAX_Y - SANDBOX_MIN_Y) * index as f32 / 8.0;
         commands.spawn((
             Mesh3d(assets.world_x_rail_mesh.clone()),
@@ -1039,11 +1051,11 @@ fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAs
     let mut seed = 0x00C0_FFEE_u32;
     for _ in 0..96 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let x = (seed % 2600) as f32 - 1300.0;
+        let x = (seed % 7800) as f32 - 3900.0;
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let y = (seed % 2000) as f32 - 1000.0;
+        let y = (seed % 6000) as f32 - 3000.0;
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let z = -220.0 - (seed % 2600) as f32;
+        let z = -660.0 - (seed % 7800) as f32;
         let scale = 0.5 + (seed % 8) as f32 * 0.2;
         commands.spawn((
             Mesh3d(assets.world_star_mesh.clone()),
@@ -1051,6 +1063,13 @@ fn spawn_sandbox_world(commands: &mut Commands<'_, '_>, assets: &SandboxRenderAs
             Transform::from_xyz(x, y, z).with_scale(Vec3::splat(scale)),
         ));
     }
+}
+
+fn sandbox_map_position(position: Vec3) -> Vec2 {
+    Vec2::new(
+        ((position.x - SANDBOX_MIN_X) / (SANDBOX_MAX_X - SANDBOX_MIN_X) * 100.0).clamp(0.0, 100.0),
+        ((SANDBOX_MAX_Z - position.z) / (SANDBOX_MAX_Z - SANDBOX_MIN_Z) * 100.0).clamp(0.0, 100.0),
+    )
 }
 
 fn setup_ui(
@@ -1137,6 +1156,7 @@ fn setup_ui(
 
     let mut sandbox_canvas = None;
     let mut sandbox_library = None;
+    let mut sandbox_map = None;
     commands
         .spawn((
             Node {
@@ -1162,7 +1182,7 @@ fn setup_ui(
                 .with_children(|canvas| {
                     canvas.spawn((
                         Text::new(
-                            "CARD CREATOR SANDBOX\nRight-drag: look · WASD: fly · E/Q: rise/dive · Shift: boost\nClick a card to add it; drag cards to guide them.\nNumbers bounce · text seeks numbers · artwork nudges nearby cards",
+                            "CARD CREATOR SANDBOX\nRight-drag: look · WASD: fly · E/Q: rise/dive · Shift: boost\nClick a card to add it; drag cards to guide them.\nThe world map tracks cards and your camera.",
                         ),
                         TextFont { font_size: FontSize::Px(16.0), ..default() },
                         TextColor(Color::srgb(0.78, 0.84, 0.94)),
@@ -1193,6 +1213,58 @@ fn setup_ui(
                     Text::new("CARD LIBRARY"),
                     TextFont { font_size: FontSize::Px(20.0), ..default() },
                     TextColor(Color::srgb(0.98, 0.76, 0.33)),
+                ));
+                panel.spawn((
+                    Text::new("WORLD MAP"),
+                    TextFont { font_size: FontSize::Px(12.0), ..default() },
+                    TextColor(Color::srgb(0.74, 0.84, 0.96)),
+                ));
+                sandbox_map = Some(
+                    panel
+                        .spawn((
+                            Node {
+                                width: percent(100),
+                                height: px(142),
+                                position_type: PositionType::Relative,
+                                overflow: Overflow::clip(),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(4)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.025, 0.035, 0.055)),
+                            BorderColor::all(Color::srgb(0.2, 0.27, 0.38)),
+                        ))
+                        .with_children(|map| {
+                            for index in 1..4 {
+                                let coordinate = index as f32 * 25.0;
+                                map.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: percent(coordinate),
+                                        width: px(1),
+                                        height: percent(100),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.09, 0.12, 0.17)),
+                                ));
+                                map.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        top: percent(coordinate),
+                                        width: percent(100),
+                                        height: px(1),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.09, 0.12, 0.17)),
+                                ));
+                            }
+                        })
+                        .id(),
+                );
+                panel.spawn((
+                    Text::new("Cards: amber · Camera: blue"),
+                    TextFont { font_size: FontSize::Px(10.0), ..default() },
+                    TextColor(Color::srgb(0.65, 0.74, 0.86)),
                 ));
                 panel
                     .spawn((
@@ -1247,6 +1319,44 @@ fn setup_ui(
                 );
             });
         });
+
+    if let Some(map_root) = sandbox_map {
+        commands.insert_resource(SandboxMapRoot(map_root));
+        commands.entity(map_root).with_children(|map| {
+            map.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(10),
+                    height: px(10),
+                    left: percent(50),
+                    top: percent(50),
+                    border_radius: BorderRadius::all(px(2)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.35, 0.82, 1.0)),
+                SandboxMapMarker(SandboxMapMarkerKind::Camera),
+            ));
+            for (placement_index, placement) in sandbox_layout.placements.iter().enumerate() {
+                if (placement.card_index as usize) < collection.cards.len() {
+                    let map_position =
+                        sandbox_map_position(Vec3::new(placement.x, placement.y, placement.z));
+                    map.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            width: px(6),
+                            height: px(6),
+                            left: percent(map_position.x),
+                            top: percent(map_position.y),
+                            border_radius: BorderRadius::all(px(3)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
+                        SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
+                    ));
+                }
+            }
+        });
+    }
 
     let mut gallery_entity = None;
     commands
@@ -1505,6 +1615,7 @@ fn spawn_sandbox_card(
     library_cards: Query<'_, '_, &SandboxLibraryCard>,
     collection: Res<'_, CardCollection>,
     render_assets: Res<'_, SandboxRenderAssets>,
+    map_root: Res<'_, SandboxMapRoot>,
     mut layout: ResMut<'_, SandboxLayout>,
     mut dirty: ResMut<'_, SandboxDirty>,
     mut status: Query<'_, '_, &mut Text, With<SandboxStatusText>>,
@@ -1561,18 +1672,40 @@ fn spawn_sandbox_card(
         &placement,
         Quat::IDENTITY,
     );
+    let map_position = sandbox_map_position(Vec3::new(placement.x, placement.y, placement.z));
+    commands.entity(map_root.0).with_children(|map| {
+        map.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                width: px(6),
+                height: px(6),
+                left: percent(map_position.x),
+                top: percent(map_position.y),
+                border_radius: BorderRadius::all(px(3)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
+            SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
+        ));
+    });
 }
 
 fn clear_sandbox(
     _: On<'_, '_, Activate>,
     mut commands: Commands<'_, '_>,
     objects: Query<'_, '_, Entity, With<SandboxObject>>,
+    map_markers: Query<'_, '_, (Entity, &SandboxMapMarker)>,
     mut layout: ResMut<'_, SandboxLayout>,
     mut dirty: ResMut<'_, SandboxDirty>,
     mut status: Query<'_, '_, &mut Text, With<SandboxStatusText>>,
 ) {
     for entity in &objects {
         commands.entity(entity).despawn();
+    }
+    for (entity, marker) in &map_markers {
+        if matches!(marker.0, SandboxMapMarkerKind::Card(_)) {
+            commands.entity(entity).despawn();
+        }
     }
     layout.placements.clear();
     dirty.0 = true;
@@ -1644,6 +1777,7 @@ fn update_sandbox(
     mut layout: ResMut<'_, SandboxLayout>,
     mut dirty: ResMut<'_, SandboxDirty>,
     mut objects: Query<'_, '_, (Entity, &SandboxObject, &mut Transform)>,
+    mut map_markers: Query<'_, '_, (&SandboxMapMarker, &mut Node)>,
     mut drag: Local<'_, Option<SandboxDrag>>,
     mut fly: Local<'_, SandboxFlyState>,
 ) {
@@ -1769,6 +1903,21 @@ fn update_sandbox(
         if Some(entity) == drag.map(|state| state.entity) {
             transform.rotation = rotation;
         }
+    }
+
+    for (marker, mut node) in &mut map_markers {
+        let position = match marker.0 {
+            SandboxMapMarkerKind::Camera => camera_transform.translation(),
+            SandboxMapMarkerKind::Card(placement_index) => {
+                let Some(placement) = layout.placements.get(placement_index) else {
+                    continue;
+                };
+                Vec3::new(placement.x, placement.y, placement.z)
+            }
+        };
+        let map_position = sandbox_map_position(position);
+        node.left = percent(map_position.x);
+        node.top = percent(map_position.y);
     }
 }
 
@@ -2645,6 +2794,16 @@ mod tests {
             intersect_sandbox_plane(&ray, Vec3::ZERO, Vec3::Z),
             Some((Vec3::new(25.0, -10.0, 0.0), 100.0)),
         );
+    }
+
+    #[test]
+    fn sandbox_map_projects_world_corners_and_center() {
+        assert_eq!(sandbox_map_position(Vec3::new(SANDBOX_MIN_X, 0.0, SANDBOX_MAX_Z)), Vec2::ZERO,);
+        assert_eq!(
+            sandbox_map_position(Vec3::new(SANDBOX_MAX_X, 0.0, SANDBOX_MIN_Z)),
+            Vec2::splat(100.0),
+        );
+        assert_eq!(sandbox_map_position(Vec3::ZERO), Vec2::splat(50.0));
     }
 
     #[test]
