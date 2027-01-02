@@ -76,7 +76,11 @@ The world map tracks card locations and the flying camera. Click cards in the li
 drag them through the world. Number cards bounce, text cards seek number cards, and artwork cards
 nudge nearby cards; collisions create additional motion. Right-drag to look around, use WASD to fly,
 E/Q to rise or dive, and hold Shift to move faster. A subtle grid and starfield provide depth cues.
-The scene autosaves beside the ROM as `<rom filename>.sandbox`.
+The scene autosaves beside the ROM as `<rom filename>.sandbox`. A fourth window, **jgenesis ROM
+World**, mirrors the shared card world and map with the emulator's live ROM frame displayed as its
+textured backdrop. The world includes the ROM's live Genesis VDP Plane A level tiles and Plane B
+background tiles, decoded from the active VRAM tilemaps, with a compact overlay preview of both
+planes and a live game-frame inset.
 
 The original multi-console emulator UI remains available explicitly:
 

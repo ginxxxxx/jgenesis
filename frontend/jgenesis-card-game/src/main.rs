@@ -12,6 +12,7 @@ use bevy::window::{PrimaryWindow, WindowRef};
 use bincode::{Decode, Encode};
 use clap::Parser;
 use genesis_components::debug::{CopySpriteAttributesResult, SpriteAttributeEntry};
+use genesis_components::vdp::debug::BackgroundPlane;
 use genesis_config::{GenesisButton, GenesisEmulatorConfig, GenesisInputs};
 use genesis_core::api::{GenesisEmulator, GenesisHardware};
 use jgenesis_common::frontend::{
@@ -55,6 +56,12 @@ struct Args {
 struct ScreenTexture {
     image: Handle<Image>,
     frame_size: FrameSize,
+}
+
+#[derive(Resource)]
+struct RomWorldTextures {
+    plane_a: Handle<Image>,
+    plane_b: Handle<Image>,
 }
 
 #[derive(Resource, Default, Clone, Debug, Encode, Decode, PartialEq, Eq)]
@@ -139,6 +146,12 @@ struct SandboxWindow;
 struct SandboxCamera;
 
 #[derive(Component)]
+struct SandboxWorldWindow;
+
+#[derive(Component)]
+struct SandboxWorldCamera;
+
+#[derive(Component)]
 struct SandboxCanvas;
 
 #[derive(Component)]
@@ -167,7 +180,7 @@ struct SandboxClearButton;
 struct SandboxStatusText;
 
 #[derive(Resource, Clone, Copy)]
-struct SandboxMapRoot(Entity);
+struct SandboxMapRoot([Entity; 2]);
 
 #[derive(Component)]
 struct SandboxMapMarker(SandboxMapMarkerKind);
@@ -897,6 +910,15 @@ fn main() -> anyhow::Result<()> {
 
     let mut initial_image = image_from_pixels(renderer.size, &renderer.pixels);
     initial_image.sampler = ImageSampler::nearest();
+    let vdp_debug_state = emulator.vdp_debug_state();
+    let (plane_a_size, plane_a_pixels) =
+        vdp_debug_state.background_plane_image(BackgroundPlane::PlaneA);
+    let (plane_b_size, plane_b_pixels) =
+        vdp_debug_state.background_plane_image(BackgroundPlane::PlaneB);
+    let mut plane_a_image = image_from_genesis_colors(plane_a_size, &plane_a_pixels);
+    plane_a_image.sampler = ImageSampler::nearest();
+    let mut plane_b_image = image_from_genesis_colors(plane_b_size, &plane_b_pixels);
+    plane_b_image.sampler = ImageSampler::nearest();
 
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -908,6 +930,8 @@ fn main() -> anyhow::Result<()> {
         ..default()
     }));
     let screen_texture = app.world_mut().resource_mut::<Assets<Image>>().add(initial_image);
+    let plane_a_texture = app.world_mut().resource_mut::<Assets<Image>>().add(plane_a_image);
+    let plane_b_texture = app.world_mut().resource_mut::<Assets<Image>>().add(plane_b_image);
     let frame_size = renderer.size;
     app.insert_non_send(EmulatorRuntime {
         emulator,
@@ -918,6 +942,7 @@ fn main() -> anyhow::Result<()> {
         error: None,
     })
     .insert_resource(ScreenTexture { image: screen_texture, frame_size })
+    .insert_resource(RomWorldTextures { plane_a: plane_a_texture, plane_b: plane_b_texture })
     .insert_resource(card_collection)
     .insert_resource(sandbox_layout)
     .insert_resource(SandboxScenePath(sandbox_scene_path.clone()))
@@ -927,11 +952,13 @@ fn main() -> anyhow::Result<()> {
         Update,
         (
             update_game,
+            update_rom_world_textures,
             scroll_card_gallery,
             scroll_emulator_debug_window,
             scroll_sandbox_library,
             resize_sandbox_camera_viewport,
             update_sandbox,
+            sync_sandbox_world_camera,
             persist_sandbox_layout,
         )
             .chain(),
@@ -1075,6 +1102,7 @@ fn sandbox_map_position(position: Vec3) -> Vec2 {
 fn setup_ui(
     mut commands: Commands<'_, '_>,
     screen: Res<'_, ScreenTexture>,
+    rom_world_textures: Res<'_, RomWorldTextures>,
     collection: Res<'_, CardCollection>,
     sandbox_layout: Res<'_, SandboxLayout>,
     mut images: ResMut<'_, Assets<Image>>,
@@ -1100,6 +1128,14 @@ fn setup_ui(
         })
         .insert(SandboxWindow)
         .id();
+    let world_window = commands
+        .spawn(Window {
+            title: "jgenesis ROM World".into(),
+            resolution: (1200, 800).into(),
+            ..default()
+        })
+        .insert(SandboxWorldWindow)
+        .id();
     commands.spawn((
         Camera3d::default(),
         Camera {
@@ -1112,6 +1148,18 @@ fn setup_ui(
         Transform::from_xyz(0.0, 0.0, 900.0).looking_at(Vec3::ZERO, Vec3::Y),
         SandboxCamera,
     ));
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            order: -1,
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.018, 0.028, 0.05)),
+            ..default()
+        },
+        Projection::Perspective(PerspectiveProjection { far: 10_000.0, ..default() }),
+        RenderTarget::Window(WindowRef::Entity(world_window)),
+        Transform::from_xyz(0.0, 0.0, 900.0).looking_at(Vec3::ZERO, Vec3::Y),
+        SandboxWorldCamera,
+    ));
     let sandbox_ui_camera = commands
         .spawn((
             Camera2d,
@@ -1119,8 +1167,55 @@ fn setup_ui(
             RenderTarget::Window(WindowRef::Entity(sandbox_window)),
         ))
         .id();
+    let world_ui_camera = commands
+        .spawn((
+            Camera2d,
+            Camera { order: 0, clear_color: ClearColorConfig::None, ..default() },
+            RenderTarget::Window(WindowRef::Entity(world_window)),
+        ))
+        .id();
     let sandbox_assets = create_sandbox_render_assets(&mut meshes, &mut materials);
     spawn_sandbox_world(&mut commands, &sandbox_assets);
+    let rom_background_height = SANDBOX_MAX_Y - SANDBOX_MIN_Y + 40.0;
+    let rom_background_width =
+        rom_background_height * screen.frame_size.width as f32 / screen.frame_size.height as f32;
+    let rom_background_mesh =
+        meshes.add(Rectangle::new(rom_background_width, rom_background_height));
+    let rom_background_material = materials.add(StandardMaterial {
+        base_color_texture: Some(screen.image.clone()),
+        unlit: true,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(rom_background_mesh),
+        MeshMaterial3d(rom_background_material),
+        Transform::from_xyz(0.0, 0.0, SANDBOX_MIN_Z - 7.0),
+    ));
+    let plane_b_material = materials.add(StandardMaterial {
+        base_color_texture: Some(rom_world_textures.plane_b.clone()),
+        unlit: true,
+        cull_mode: None,
+        alpha_mode: AlphaMode::Mask(0.5),
+        ..default()
+    });
+    let plane_a_material = materials.add(StandardMaterial {
+        base_color_texture: Some(rom_world_textures.plane_a.clone()),
+        unlit: true,
+        cull_mode: None,
+        alpha_mode: AlphaMode::Mask(0.5),
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(sandbox_assets.world_backdrop_mesh.clone()),
+        MeshMaterial3d(plane_b_material),
+        Transform::from_xyz(0.0, 0.0, SANDBOX_MIN_Z - 6.0),
+    ));
+    commands.spawn((
+        Mesh3d(sandbox_assets.world_backdrop_mesh.clone()),
+        MeshMaterial3d(plane_a_material),
+        Transform::from_xyz(0.0, 0.0, SANDBOX_MIN_Z - 5.0),
+    ));
     commands.insert_resource(sandbox_assets.clone());
 
     commands
@@ -1157,6 +1252,7 @@ fn setup_ui(
     let mut sandbox_canvas = None;
     let mut sandbox_library = None;
     let mut sandbox_map = None;
+    let mut world_map = None;
     commands
         .spawn((
             Node {
@@ -1320,42 +1416,223 @@ fn setup_ui(
             });
         });
 
-    if let Some(map_root) = sandbox_map {
-        commands.insert_resource(SandboxMapRoot(map_root));
-        commands.entity(map_root).with_children(|map| {
-            map.spawn((
+    commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: percent(100),
+                position_type: PositionType::Relative,
+                ..default()
+            },
+            UiTargetCamera(world_ui_camera),
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Text::new("ROM WORLD · LIVE LEVEL + BACKGROUND GRAPHICS"),
+                TextFont { font_size: FontSize::Px(16.0), ..default() },
+                TextColor(Color::srgb(0.88, 0.92, 1.0)),
                 Node {
                     position_type: PositionType::Absolute,
-                    width: px(10),
-                    height: px(10),
-                    left: percent(50),
-                    top: percent(50),
-                    border_radius: BorderRadius::all(px(2)),
+                    left: px(18),
+                    top: px(16),
                     ..default()
                 },
-                BackgroundColor(Color::srgb(0.35, 0.82, 1.0)),
-                SandboxMapMarker(SandboxMapMarkerKind::Camera),
             ));
-            for (placement_index, placement) in sandbox_layout.placements.iter().enumerate() {
-                if (placement.card_index as usize) < collection.cards.len() {
-                    let map_position =
-                        sandbox_map_position(Vec3::new(placement.x, placement.y, placement.z));
-                    map.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            width: px(6),
-                            height: px(6),
-                            left: percent(map_position.x),
-                            top: percent(map_position.y),
-                            border_radius: BorderRadius::all(px(3)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
-                        SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
-                    ));
-                }
-            }
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(18),
+                    top: px(48),
+                    width: px(336),
+                    height: px(254),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(5),
+                    padding: UiRect::all(px(7)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.035, 0.047, 0.075, 0.9)),
+                BorderColor::all(Color::srgb(0.2, 0.27, 0.38)),
+            ))
+            .with_children(|frame_panel| {
+                frame_panel.spawn((
+                    Text::new("LIVE ROM FRAME"),
+                    TextFont { font_size: FontSize::Px(11.0), ..default() },
+                    TextColor(Color::srgb(0.88, 0.92, 1.0)),
+                ));
+                frame_panel.spawn((
+                    ImageNode {
+                        image: screen.image.clone(),
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node { width: percent(100), flex_grow: 1.0, min_height: px(0), ..default() },
+                    BackgroundColor(Color::BLACK),
+                ));
+            });
+            root.spawn((
+                Node {
+                    width: px(280),
+                    height: px(360),
+                    position_type: PositionType::Absolute,
+                    top: px(18),
+                    right: px(18),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(5),
+                    padding: UiRect::all(px(8)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.035, 0.047, 0.075, 0.9)),
+                BorderColor::all(Color::srgb(0.2, 0.27, 0.38)),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    Text::new("SHARED WORLD MAP"),
+                    TextFont { font_size: FontSize::Px(12.0), ..default() },
+                    TextColor(Color::srgb(0.74, 0.84, 0.96)),
+                ));
+                world_map = Some(
+                    panel
+                        .spawn((
+                            Node {
+                                width: percent(100),
+                                height: px(142),
+                                position_type: PositionType::Relative,
+                                overflow: Overflow::clip(),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(4)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.025, 0.035, 0.055)),
+                            BorderColor::all(Color::srgb(0.2, 0.27, 0.38)),
+                        ))
+                        .with_children(|map| {
+                            for index in 1..4 {
+                                let coordinate = index as f32 * 25.0;
+                                map.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: percent(coordinate),
+                                        width: px(1),
+                                        height: percent(100),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.09, 0.12, 0.17)),
+                                ));
+                                map.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        top: percent(coordinate),
+                                        width: percent(100),
+                                        height: px(1),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.09, 0.12, 0.17)),
+                                ));
+                            }
+                        })
+                        .id(),
+                );
+                panel.spawn((
+                    Text::new("Cards: amber · Camera: blue"),
+                    TextFont { font_size: FontSize::Px(10.0), ..default() },
+                    TextColor(Color::srgb(0.65, 0.74, 0.86)),
+                ));
+                panel.spawn((
+                    Text::new("LIVE ROM TILE PLANES"),
+                    TextFont { font_size: FontSize::Px(11.0), ..default() },
+                    TextColor(Color::srgb(0.88, 0.92, 1.0)),
+                ));
+                panel
+                    .spawn(Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(6),
+                        min_height: px(0),
+                        ..default()
+                    })
+                    .with_children(|previews| {
+                        for (label, image) in [
+                            ("LEVEL · PLANE A", rom_world_textures.plane_a.clone()),
+                            ("BACKGROUND · PLANE B", rom_world_textures.plane_b.clone()),
+                        ] {
+                            previews
+                                .spawn(Node {
+                                    width: percent(50),
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: px(4),
+                                    min_width: px(0),
+                                    ..default()
+                                })
+                                .with_children(|preview| {
+                                    preview.spawn((
+                                        Text::new(label),
+                                        TextFont { font_size: FontSize::Px(9.0), ..default() },
+                                        TextColor(Color::srgb(0.74, 0.84, 0.96)),
+                                    ));
+                                    preview.spawn((
+                                        ImageNode {
+                                            image,
+                                            image_mode: NodeImageMode::Stretch,
+                                            ..default()
+                                        },
+                                        Node {
+                                            width: percent(100),
+                                            height: px(120),
+                                            border: UiRect::all(px(1)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(Color::srgb(0.025, 0.035, 0.055)),
+                                        BorderColor::all(Color::srgb(0.2, 0.27, 0.38)),
+                                    ));
+                                });
+                        }
+                    });
+            });
         });
+
+    if let (Some(sandbox_map), Some(world_map)) = (sandbox_map, world_map) {
+        let map_roots = [sandbox_map, world_map];
+        commands.insert_resource(SandboxMapRoot(map_roots));
+        for map_root in map_roots {
+            commands.entity(map_root).with_children(|map| {
+                map.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: px(10),
+                        height: px(10),
+                        left: percent(50),
+                        top: percent(0),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.35, 0.82, 1.0)),
+                    SandboxMapMarker(SandboxMapMarkerKind::Camera),
+                ));
+                for (placement_index, placement) in sandbox_layout.placements.iter().enumerate() {
+                    if (placement.card_index as usize) < collection.cards.len() {
+                        let map_position =
+                            sandbox_map_position(Vec3::new(placement.x, placement.y, placement.z));
+                        map.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                width: px(6),
+                                height: px(6),
+                                left: percent(map_position.x),
+                                top: percent(map_position.y),
+                                border_radius: BorderRadius::all(px(3)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
+                            SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
+                        ));
+                    }
+                }
+            });
+        }
     }
 
     let mut gallery_entity = None;
@@ -1673,21 +1950,23 @@ fn spawn_sandbox_card(
         Quat::IDENTITY,
     );
     let map_position = sandbox_map_position(Vec3::new(placement.x, placement.y, placement.z));
-    commands.entity(map_root.0).with_children(|map| {
-        map.spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                width: px(6),
-                height: px(6),
-                left: percent(map_position.x),
-                top: percent(map_position.y),
-                border_radius: BorderRadius::all(px(3)),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
-            SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
-        ));
-    });
+    for map_root in map_root.0 {
+        commands.entity(map_root).with_children(|map| {
+            map.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(6),
+                    height: px(6),
+                    left: percent(map_position.x),
+                    top: percent(map_position.y),
+                    border_radius: BorderRadius::all(px(3)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.95, 0.72, 0.35)),
+                SandboxMapMarker(SandboxMapMarkerKind::Card(placement_index)),
+            ));
+        });
+    }
 }
 
 fn clear_sandbox(
@@ -1918,6 +2197,15 @@ fn update_sandbox(
         let map_position = sandbox_map_position(position);
         node.left = percent(map_position.x);
         node.top = percent(map_position.y);
+    }
+}
+
+fn sync_sandbox_world_camera(
+    source: Query<'_, '_, &Transform, (With<SandboxCamera>, Without<SandboxWorldCamera>)>,
+    mut target: Query<'_, '_, &mut Transform, (With<SandboxWorldCamera>, Without<SandboxCamera>)>,
+) {
+    if let (Ok(source), Ok(mut target)) = (source.single(), target.single_mut()) {
+        *target = *source;
     }
 }
 
@@ -2602,6 +2890,55 @@ fn framebuffer_pixels(frame_buffer: &[GenesisColor], frame_size: FrameSize) -> V
         .collect()
 }
 
+fn image_from_genesis_colors(size: FrameSize, colors: &[GenesisColor]) -> Image {
+    let pixels = genesis_colors_to_pixels(colors);
+    image_from_pixels(size, &pixels)
+}
+
+fn update_rom_world_textures(
+    time: Res<'_, Time>,
+    runtime: NonSend<'_, EmulatorRuntime>,
+    textures: Res<'_, RomWorldTextures>,
+    mut images: ResMut<'_, Assets<Image>>,
+    mut timer: Local<'_, Option<Timer>>,
+) {
+    let timer = timer.get_or_insert_with(|| Timer::from_seconds(0.25, TimerMode::Repeating));
+    if !timer.tick(time.delta()).just_finished() {
+        return;
+    }
+
+    let vdp = runtime.emulator.vdp_debug_state();
+    let (size, colors) = vdp.background_plane_image(BackgroundPlane::PlaneA);
+    let pixels = genesis_colors_to_pixels(&colors);
+    {
+        let Some(mut image) = images.get_mut(&textures.plane_a) else {
+            log::error!("ROM world level texture asset is missing");
+            return;
+        };
+        update_image_pixels(&mut image, size, pixels);
+    }
+
+    let (size, colors) = vdp.background_plane_image(BackgroundPlane::PlaneB);
+    let pixels = genesis_colors_to_pixels(&colors);
+    let Some(mut image) = images.get_mut(&textures.plane_b) else {
+        log::error!("ROM world background texture asset is missing");
+        return;
+    };
+    update_image_pixels(&mut image, size, pixels);
+}
+
+fn genesis_colors_to_pixels(colors: &[GenesisColor]) -> Vec<u8> {
+    colors.iter().flat_map(|color| [color.r, color.g, color.b, color.a]).collect()
+}
+
+fn update_image_pixels(image: &mut Image, size: FrameSize, pixels: Vec<u8>) {
+    let extent = Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 };
+    if image.texture_descriptor.size != extent {
+        image.resize(extent);
+    }
+    image.data = Some(pixels);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2817,10 +3154,19 @@ mod tests {
             .insert_resource(SandboxDirty::default())
             .add_message::<MouseMotion>();
         app.world_mut().spawn((Window { focused: true, ..default() }, SandboxWindow));
-        app.world_mut().spawn((Camera::default(), Transform::default(), SandboxCamera));
-        app.add_systems(Update, (resize_sandbox_camera_viewport, update_sandbox).chain());
+        let source_transform = Transform::from_xyz(12.0, 34.0, 900.0);
+        app.world_mut().spawn((Camera::default(), source_transform, SandboxCamera));
+        let world_camera = app.world_mut().spawn((Transform::default(), SandboxWorldCamera)).id();
+        app.add_systems(
+            Update,
+            (resize_sandbox_camera_viewport, update_sandbox, sync_sandbox_world_camera).chain(),
+        );
 
         app.update();
+        assert_eq!(
+            app.world().get::<Transform>(world_camera).unwrap().translation,
+            source_transform.translation,
+        );
     }
 
     #[test]

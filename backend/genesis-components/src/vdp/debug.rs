@@ -1,7 +1,7 @@
 use crate::debug::{CopySpriteAttributesResult, CramEntry, SpriteAttributeEntry};
 use crate::vdp;
 use crate::vdp::colors::ColorTables;
-use crate::vdp::registers::{DebugRegister, Registers};
+use crate::vdp::registers::{DebugRegister, Registers, ScrollSize};
 use crate::vdp::render::PatternGeneratorRowArgs;
 use crate::vdp::{
     CachedSpriteData, ColorModifier, ControlWriteFlag, Cram, DataPortLocation, DataPortMode,
@@ -44,6 +44,12 @@ pub struct VdpDebugState {
     debug_register: DebugRegister,
     cached_sprite_attributes: Box<[CachedSpriteData]>,
     internal_state: VdpInternalDebugState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundPlane {
+    PlaneA,
+    PlaneB,
 }
 
 impl Vdp {
@@ -98,6 +104,84 @@ impl Vdp {
 }
 
 impl VdpDebugState {
+    #[must_use]
+    pub fn background_plane_image(&self, plane: BackgroundPlane) -> (FrameSize, Vec<Color>) {
+        Self::render_background_plane(
+            &self.vram,
+            &self.cram,
+            &self.color_tables,
+            &self.latched_registers,
+            plane,
+        )
+    }
+
+    fn render_background_plane(
+        vram: &Vram,
+        cram: &Cram,
+        color_tables: &ColorTables,
+        registers: &Registers,
+        plane: BackgroundPlane,
+    ) -> (FrameSize, Vec<Color>) {
+        let cell_height_shift = registers.interlacing_mode.cell_height_shift();
+        let cell_height = 1_u32 << cell_height_shift;
+        let width = u32::from(registers.horizontal_scroll_size.to_pixels());
+        let height = u32::from(registers.vertical_scroll_size.to_pixels()) * cell_height / 8;
+        let width_cells = width / 8;
+        let height_cells = height / cell_height;
+        let name_table_width = match registers.horizontal_scroll_size {
+            ScrollSize::Invalid => 32,
+            scroll_size => u16::from(scroll_size),
+        };
+        let name_table_base_addr = match plane {
+            BackgroundPlane::PlaneA => registers.scroll_a_base_nt_addr,
+            BackgroundPlane::PlaneB => registers.scroll_b_base_nt_addr,
+        };
+        let mut pixels = vec![Color::TRANSPARENT; (width * height) as usize];
+
+        for tile_y in 0..height_cells {
+            for tile_x in 0..width_cells {
+                let name_table_offset =
+                    (2 * (tile_y * u32::from(name_table_width) + tile_x)) & 0x1FFF;
+                let address = name_table_base_addr.wrapping_add(name_table_offset as u16) as usize;
+                let word = u16::from_be_bytes([vram[address], vram[(address + 1) & 0xFFFF]]);
+                let palette = ((word >> 13) & 0x03) as u8;
+                let vertical_flip = word & 0x1000 != 0;
+                let horizontal_flip = word & 0x0800 != 0;
+                let pattern_generator = word & 0x07FF;
+
+                for tile_row in 0..cell_height {
+                    let colors = render::read_pattern_generator_row(
+                        vram,
+                        PatternGeneratorRowArgs {
+                            vertical_flip,
+                            horizontal_flip,
+                            pattern_generator,
+                            row: tile_row as u16,
+                            cell_height_shift,
+                        },
+                    );
+
+                    for (tile_col, color_id) in colors.into_iter().enumerate() {
+                        let color = if color_id == 0 {
+                            Color::TRANSPARENT
+                        } else {
+                            parse_gen_color(
+                                colors::resolve(cram, palette, color_id),
+                                ColorModifier::None,
+                                color_tables,
+                            )
+                        };
+                        let x = tile_x * 8 + tile_col as u32;
+                        let y = tile_y * cell_height + tile_row;
+                        pixels[(y * width + x) as usize] = color;
+                    }
+                }
+            }
+        }
+
+        (FrameSize { width, height }, pixels)
+    }
+
     #[must_use]
     pub fn sprite_image(&self, sprite: SpriteAttributeEntry) -> (FrameSize, Vec<Color>) {
         let cell_height_shift = self.registers.interlacing_mode.cell_height_shift();
@@ -404,4 +488,44 @@ fn parse_gen_color(gen_color: u16, modifier: ColorModifier, tables: &ColorTables
     let g = ((gen_color >> 5) & 0x07) as u8;
     let b = ((gen_color >> 9) & 0x07) as u8;
     colors::gen_to_rgba(r, g, b, 255, modifier, tables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_plane_image_decodes_name_table_tiles_with_transparency() {
+        let mut vram = [0; 64 * 1024];
+        let mut cram = [0; 64];
+        let mut registers = Registers::new();
+        registers.scroll_a_base_nt_addr = 0x4000;
+        registers.scroll_b_base_nt_addr = 0x2000;
+        vram[0x4000..0x4002].copy_from_slice(&1_u16.to_be_bytes());
+        vram[0x2000..0x2002].copy_from_slice(&1_u16.to_be_bytes());
+        for row in 0..8 {
+            vram[32 + row * 4..32 + row * 4 + 4].fill(0x11);
+        }
+        cram[1] = 0x000E;
+
+        let (size, plane_a) = VdpDebugState::render_background_plane(
+            &vram,
+            &cram,
+            &ColorTables::NON_LINEAR,
+            &registers,
+            BackgroundPlane::PlaneA,
+        );
+        let (_, plane_b) = VdpDebugState::render_background_plane(
+            &vram,
+            &cram,
+            &ColorTables::NON_LINEAR,
+            &registers,
+            BackgroundPlane::PlaneB,
+        );
+
+        assert_eq!(size, FrameSize { width: 256, height: 256 });
+        assert_eq!(plane_a[0], Color::rgba(255, 0, 0, 255));
+        assert_eq!(plane_a[8], Color::TRANSPARENT);
+        assert_eq!(plane_b[0], Color::rgba(255, 0, 0, 255));
+    }
 }
